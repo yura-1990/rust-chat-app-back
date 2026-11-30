@@ -40,6 +40,10 @@ pub struct Message {
     pub text: String,
     pub created_at_ms: i64,
     pub media: Option<MediaRef>,
+    /// Shared by every message sent together as one multi-photo batch, so
+    /// clients can render them as a single album/grid instead of N bubbles.
+    /// `None` for an ordinary (ungrouped) message.
+    pub media_group_id: Option<i64>,
     pub reply_to_id: Option<i64>,
     pub reply_preview: Option<ReplyPreviewRef>,
     pub forwarded_from: Option<ForwardedFromRef>,
@@ -687,6 +691,7 @@ impl ChatService {
         author_id: i64,
         text: String,
         media: Option<MediaRef>,
+        media_group_id: Option<i64>,
         reply_to_id: Option<i64>,
         forwarded_from: Option<ForwardedFromRef>,
         kind: &str,
@@ -696,9 +701,9 @@ impl ChatService {
         sqlx::query(
             "insert into messages
                 (id, chat_id, author_id, body, created_at_ms,
-                 media_id, media_kind, media_mime, media_name, media_size, media_duration_ms,
+                 media_id, media_kind, media_mime, media_name, media_size, media_duration_ms, media_group_id,
                  reply_to_id, forwarded_from_user_id, forwarded_from_username, kind)
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
         )
         .bind(id)
         .bind(chat_id)
@@ -711,6 +716,7 @@ impl ChatService {
         .bind(media.as_ref().and_then(|m| m.name.as_ref()))
         .bind(media.as_ref().map(|m| m.size))
         .bind(media.as_ref().and_then(|m| m.duration_ms))
+        .bind(media_group_id)
         .bind(reply_to_id)
         .bind(forwarded_from.as_ref().map(|f| f.user_id))
         .bind(forwarded_from.as_ref().map(|f| &f.username))
@@ -730,6 +736,7 @@ impl ChatService {
             text,
             created_at_ms,
             media,
+            media_group_id,
             reply_to_id,
             reply_preview,
             forwarded_from,
@@ -747,7 +754,7 @@ impl ChatService {
     /// performed the action (always a real member, never a synthetic
     /// system user) so existing author-keyed rendering keeps working.
     pub async fn insert_system_message(&self, chat_id: i64, actor_id: i64, body: String) -> Result<Message, ChatError> {
-        self.insert_message(chat_id, actor_id, body, None, None, None, "system").await
+        self.insert_message(chat_id, actor_id, body, None, None, None, None, "system").await
     }
 
     /// Partitioned conceptually by `(chat_id, id)` — `id` is a time-sortable
@@ -1103,7 +1110,7 @@ pub struct DeletedMessage {
 // matching on `r.id` — one query, no N+1; rows with no reply_to_id simply
 // join nothing.
 const MESSAGE_COLUMNS: &str = "m.id, m.chat_id, m.author_id, m.body, m.created_at_ms,
-     m.media_id, m.media_kind, m.media_mime, m.media_name, m.media_size, m.media_duration_ms,
+     m.media_id, m.media_kind, m.media_mime, m.media_name, m.media_size, m.media_duration_ms, m.media_group_id,
      m.reply_to_id, m.forwarded_from_user_id, m.forwarded_from_username,
      m.edited_at_ms, m.deleted_at_ms, m.kind, m.pinned_at_ms,
      r.author_id as reply_author_id, r.body as reply_text, r.media_kind as reply_media_kind,
@@ -1122,6 +1129,7 @@ struct MessageRow {
     media_name: Option<String>,
     media_size: Option<i64>,
     media_duration_ms: Option<i64>,
+    media_group_id: Option<i64>,
     reply_to_id: Option<i64>,
     forwarded_from_user_id: Option<i64>,
     forwarded_from_username: Option<String>,
@@ -1162,6 +1170,7 @@ fn row_to_message(row: MessageRow) -> Message {
         text: row.body,
         created_at_ms: row.created_at_ms,
         media,
+        media_group_id: row.media_group_id,
         reply_to_id: row.reply_to_id,
         reply_preview,
         forwarded_from,

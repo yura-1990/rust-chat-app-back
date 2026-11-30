@@ -79,7 +79,12 @@ fn audio_mime_to_ext(mime: &str) -> Option<&'static str> {
 fn extension_for(kind: &str, mime: &str) -> Option<&'static str> {
     match kind {
         "image" => image_mime_to_ext(mime),
-        "round_video" => video_mime_to_ext(mime),
+        // "video" (a regular, rectangular inline video attachment) and
+        // "round_video" (the Telegram-style circular video message) are
+        // separate `kind`s the client sends, but accept the exact same
+        // mimes/extensions — the only difference is how the client renders
+        // the bubble.
+        "round_video" | "video" => video_mime_to_ext(mime),
         "voice" => audio_mime_to_ext(mime),
         "file" => Some("bin"),
         _ => None,
@@ -286,8 +291,8 @@ pub async fn upload(
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 
-    if !["image", "file", "round_video", "voice"].contains(&query.kind.as_str()) {
-        return (StatusCode::BAD_REQUEST, "kind must be image, file, round_video, or voice").into_response();
+    if !["image", "file", "round_video", "video", "voice"].contains(&query.kind.as_str()) {
+        return (StatusCode::BAD_REQUEST, "kind must be image, file, round_video, video, or voice").into_response();
     }
     if body.len() > MAX_UPLOAD_BYTES {
         return (StatusCode::PAYLOAD_TOO_LARGE, "file exceeds the 25 MB limit").into_response();

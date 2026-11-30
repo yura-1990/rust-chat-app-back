@@ -186,6 +186,7 @@ async fn broadcast_system_message(state: &Arc<AppState>, message: chat_service::
             reply_preview: None,
             forwarded_from: None,
             kind: message.kind,
+            media_group_id: 0,
         })),
     };
     if let Err(err) = publish_to_chat(state, message.chat_id, &envelope).await {
@@ -762,6 +763,7 @@ pub struct MessageView {
     pub text: String,
     pub created_at_ms: i64,
     pub media: Option<MediaView>,
+    pub media_group_id: Option<String>,
     pub reply_to_id: Option<String>,
     pub reply_preview: Option<ReplyPreviewView>,
     pub forwarded_from: Option<ForwardedFromView>,
@@ -789,6 +791,7 @@ fn message_view(state: &AppState, chat_id: i64, m: chat_service::Message) -> Mes
             duration_ms: media.duration_ms,
             url: state.media.signed_url(chat_id, media.media_id),
         }),
+        media_group_id: m.media_group_id.map(|id| id.to_string()),
         reply_to_id: m.reply_to_id.map(|id| id.to_string()),
         reply_preview: m.reply_preview.map(|r| ReplyPreviewView {
             message_id: r.message_id.to_string(),

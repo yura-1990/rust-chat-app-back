@@ -77,6 +77,7 @@ message SendMessage {
   Media media = 4; // present for a media message (optionally with a caption in `text`)
   uint64 reply_to_id = 5; // 0 = not a reply; must be a message in this same chat
   ForwardedFrom forwarded_from = 6; // present when forwarding someone else's message
+  uint64 media_group_id = 7; // 0 = standalone; shared by every message sent together as one multi-photo batch, so clients can render them as a single album/grid
 }
 
 // Server -> client (broadcast to all participants, including the sender).
@@ -92,6 +93,7 @@ message MessageCreated {
   ReplyPreview reply_preview = 9; // server-resolved snapshot of the replied-to message
   ForwardedFrom forwarded_from = 10;
   string kind = 11; // "text" (default/empty) | "system" — a server-generated notice, not authored chat text
+  uint64 media_group_id = 12; // mirrors SendMessage.media_group_id — 0 = standalone
 }
 
 // A lightweight, server-computed snapshot of the message being replied

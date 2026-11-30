@@ -1,0 +1,2 @@
+[env]
+PROTOC = { value = "../.tools/protoc/bin/protoc.exe", relative = true }

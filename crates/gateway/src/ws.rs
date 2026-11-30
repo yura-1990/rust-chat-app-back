@@ -319,6 +319,7 @@ async fn handle_send_message(state: &AppState, user_id: i64, send_message: SendM
         duration_ms: (m.duration_ms != 0).then_some(m.duration_ms as i64),
     });
     let reply_to_id = (send_message.reply_to_id != 0).then_some(send_message.reply_to_id as i64);
+    let media_group_id = (send_message.media_group_id != 0).then_some(send_message.media_group_id as i64);
     let forwarded_from = send_message.forwarded_from.as_ref().map(|f| ForwardedFromRef {
         user_id: f.user_id as i64,
         username: f.username.clone(),
@@ -326,7 +327,16 @@ async fn handle_send_message(state: &AppState, user_id: i64, send_message: SendM
 
     let message = state
         .chat
-        .insert_message(chat_id, user_id, send_message.text, incoming_media, reply_to_id, forwarded_from, "text")
+        .insert_message(
+            chat_id,
+            user_id,
+            send_message.text,
+            incoming_media,
+            media_group_id,
+            reply_to_id,
+            forwarded_from,
+            "text",
+        )
         .await
         .map_err(|err| {
             tracing::error!(?err, "failed to persist message");
@@ -372,6 +382,7 @@ async fn handle_send_message(state: &AppState, user_id: i64, send_message: SendM
             reply_preview,
             forwarded_from,
             kind: message.kind,
+            media_group_id: message.media_group_id.unwrap_or(0) as u64,
         })),
     };
 
