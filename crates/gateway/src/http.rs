@@ -76,6 +76,8 @@ fn auth_error_response(err: AuthError) -> Response {
         AuthError::InvalidCredentials | AuthError::InvalidToken => StatusCode::UNAUTHORIZED,
         AuthError::WeakPassword | AuthError::InvalidHandle | AuthError::BioTooLong => StatusCode::BAD_REQUEST,
         AuthError::InvalidPasscode | AuthError::PasscodeRequired | AuthError::LockNotEnabled => StatusCode::BAD_REQUEST,
+        AuthError::InvalidEmail | AuthError::RecoveryTokenInvalid => StatusCode::BAD_REQUEST,
+        AuthError::EmailTaken => StatusCode::CONFLICT,
         AuthError::Database(_) | AuthError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, err.to_string()).into_response()
@@ -864,6 +866,7 @@ pub struct MeResponse {
     pub bio: Option<String>,
     pub avatar_url: Option<String>,
     pub lock_enabled: bool,
+    pub email: Option<String>,
 }
 
 pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -873,8 +876,8 @@ pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     };
     match state.auth.find_by_id(claims.user_id).await {
         Ok(Some(user)) => {
-            let lock_enabled = match state.auth.find_security_info(claims.user_id).await {
-                Ok(security) => security.map(|s| s.lock_enabled).unwrap_or(false),
+            let security = match state.auth.find_security_info(claims.user_id).await {
+                Ok(security) => security,
                 Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             };
             Json(MeResponse {
@@ -883,7 +886,8 @@ pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                 handle: user.handle,
                 bio: user.bio,
                 avatar_url: user.active_avatar_media_id.map(|id| state.media.avatar_url(id)),
-                lock_enabled,
+                lock_enabled: security.as_ref().map(|s| s.lock_enabled).unwrap_or(false),
+                email: security.and_then(|s| s.email),
             })
             .into_response()
         }
@@ -1002,6 +1006,47 @@ pub async fn disable_lock(State(state): State<Arc<AppState>>, headers: HeaderMap
     };
     match state.auth.disable_passcode(user_id, &body.passcode).await {
         Ok(outcome) => (StatusCode::OK, Json(passcode_outcome_json(outcome))).into_response(),
+        Err(err) => auth_error_response(err),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SetEmailBody {
+    pub email: String,
+}
+
+#[derive(Deserialize)]
+pub struct RequestRecoveryBody {
+    pub email: String,
+}
+
+#[derive(Deserialize)]
+pub struct ConfirmRecoveryBody {
+    pub token: String,
+    pub new_passcode: String,
+}
+
+pub async fn set_email(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<SetEmailBody>) -> Response {
+    let user_id = match bearer_user(&headers, &state.auth) {
+        Ok(id) => id,
+        Err(status) => return status.into_response(),
+    };
+    match state.auth.set_email(user_id, Some(body.email.as_str())).await {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(err) => auth_error_response(err),
+    }
+}
+
+pub async fn request_lock_recovery(State(state): State<Arc<AppState>>, Json(body): Json<RequestRecoveryBody>) -> Response {
+    if let Err(err) = state.auth.request_passcode_recovery(&body.email).await {
+        tracing::warn!(?err, "passcode recovery request failed");
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "sent": true }))).into_response()
+}
+
+pub async fn confirm_lock_recovery(State(state): State<Arc<AppState>>, Json(body): Json<ConfirmRecoveryBody>) -> Response {
+    match state.auth.confirm_passcode_recovery(&body.token, &body.new_passcode).await {
+        Ok(()) => StatusCode::OK.into_response(),
         Err(err) => auth_error_response(err),
     }
 }

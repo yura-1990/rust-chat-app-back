@@ -6,9 +6,11 @@ edition.workspace = true
 [dependencies]
 argon2 = "0.6.0"
 chat-common = { path = "../common" }
+hex = "0.4.3"
 jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 rand = "0.10.4"
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.11.1"
 sqlx = { version = "0.8.6", features = ["postgres", "runtime-tokio-rustls", "macros"] }
 thiserror = "2.0.21"
+tracing = { workspace = true }

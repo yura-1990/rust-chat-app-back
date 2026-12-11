@@ -288,12 +288,14 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "chat-common",
+ "hex",
  "jsonwebtoken",
  "rand 0.10.4",
  "serde",
  "sha2 0.11.1",
  "sqlx",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]

@@ -29,6 +29,7 @@ pub struct AvatarSummary {
 
 pub struct SecurityInfo {
     pub lock_enabled: bool,
+    pub email: Option<String>,
 }
 
 pub enum PasscodeVerifyOutcome {
@@ -293,12 +294,98 @@ impl AuthService {
     /// never exposed by a lookup of another user (`/users/lookup`,
     /// `/users/search`) — only the caller's own `/me` response may see it.
     pub async fn find_security_info(&self, user_id: i64) -> Result<Option<SecurityInfo>, AuthError> {
-        let row: Option<(bool,)> =
-            sqlx::query_as("select lock_enabled from users where id = $1")
+        let row: Option<(bool, Option<String>)> =
+            sqlx::query_as("select lock_enabled, email from users where id = $1")
                 .bind(user_id)
                 .fetch_optional(&self.pool)
                 .await?;
-        Ok(row.map(|(lock_enabled,)| SecurityInfo { lock_enabled }))
+        Ok(row.map(|(lock_enabled, email)| SecurityInfo { lock_enabled, email }))
+    }
+
+    /// Minimal shape-only validation (non-empty, has `@` and `.`, ≤254
+    /// chars) — this app never sends real email, so there's no delivery
+    /// feedback loop to catch a malformed address anyway.
+    pub async fn set_email(&self, user_id: i64, email: Option<&str>) -> Result<(), AuthError> {
+        if let Some(email) = email
+            && !is_valid_email(email)
+        {
+            return Err(AuthError::InvalidEmail);
+        }
+        sqlx::query("update users set email = $1 where id = $2")
+            .bind(email)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| {
+                if is_unique_violation(&err) {
+                    AuthError::EmailTaken
+                } else {
+                    AuthError::Database(err)
+                }
+            })?;
+        Ok(())
+    }
+
+    /// Always `Ok(())` whether or not `email` matches a user — the HTTP
+    /// layer reports the same `{"sent": true}` either way, so there's no
+    /// enumeration signal for an attacker probing which emails are
+    /// registered.
+    pub async fn request_passcode_recovery(&self, email: &str) -> Result<(), AuthError> {
+        let row: Option<(i64,)> = sqlx::query_as("select id from users where email = $1")
+            .bind(email)
+            .fetch_optional(&self.pool)
+            .await?;
+        if let Some((user_id,)) = row {
+            let token = lock::generate_recovery_token();
+            let id = self.ids.next_id();
+            let created_at_ms = now_ms();
+            sqlx::query(
+                "insert into lock_reset_tokens (id, user_id, token_hash, expires_at_ms, used_at_ms, created_at_ms) values ($1, $2, $3, $4, null, $5)",
+            )
+            .bind(id)
+            .bind(user_id)
+            .bind(lock::hash_recovery_token(&token))
+            .bind(created_at_ms + lock::RECOVERY_TOKEN_TTL_MS)
+            .bind(created_at_ms)
+            .execute(&self.pool)
+            .await?;
+            tracing::info!(%email, %token, "passcode recovery token (stand-in for emailing it)");
+        }
+        Ok(())
+    }
+
+    pub async fn confirm_passcode_recovery(&self, token: &str, new_passcode: &str) -> Result<(), AuthError> {
+        lock::validate_passcode(new_passcode)?;
+        let token_hash = lock::hash_recovery_token(token);
+        let row: Option<(i64, i64, i64)> = sqlx::query_as(
+            "select id, user_id, expires_at_ms from lock_reset_tokens where token_hash = $1 and used_at_ms is null",
+        )
+        .bind(&token_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((token_id, user_id, expires_at_ms)) = row else {
+            return Err(AuthError::RecoveryTokenInvalid);
+        };
+        if expires_at_ms <= lock::now_ms() {
+            return Err(AuthError::RecoveryTokenInvalid);
+        }
+
+        let hash = password::hash(new_passcode)?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "update users set lock_passcode_hash = $1, lock_enabled = true, lock_failed_attempts = 0, lock_locked_until = null where id = $2",
+        )
+        .bind(&hash)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("update lock_reset_tokens set used_at_ms = $1 where id = $2")
+            .bind(lock::now_ms())
+            .bind(token_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn verify_passcode(&self, user_id: i64, passcode: &str) -> Result<PasscodeVerifyOutcome, AuthError> {
@@ -423,6 +510,10 @@ fn is_valid_handle(handle: &str) -> bool {
     }
     (3..=32).contains(&handle.len())
         && handle.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn is_valid_email(email: &str) -> bool {
+    !email.is_empty() && email.chars().count() <= 254 && email.contains('@') && email.contains('.')
 }
 
 fn now_ms() -> i64 {

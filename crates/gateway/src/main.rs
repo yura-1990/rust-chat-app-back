@@ -8,7 +8,7 @@ mod ws;
 use std::sync::Arc;
 
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::Router;
 use chat_auth::AuthService;
 use chat_common::snowflake::SnowflakeGenerator;
@@ -60,6 +60,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/security/lock/setup", post(http::setup_lock))
         .route("/security/lock/verify", post(http::verify_lock))
         .route("/security/lock/disable", post(http::disable_lock))
+        .route("/account/email", patch(http::set_email))
+        .route("/security/lock/recovery/request", post(http::request_lock_recovery))
+        .route("/security/lock/recovery/confirm", post(http::confirm_lock_recovery))
         .route(
             "/me/avatars",
             post(http::upload_my_avatar)

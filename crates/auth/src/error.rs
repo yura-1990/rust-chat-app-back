@@ -24,4 +24,10 @@ pub enum AuthError {
     PasscodeRequired,
     #[error("passcode lock is not enabled")]
     LockNotEnabled,
+    #[error("invalid email address")]
+    InvalidEmail,
+    #[error("email already in use")]
+    EmailTaken,
+    #[error("recovery token is invalid or expired")]
+    RecoveryTokenInvalid,
 }
