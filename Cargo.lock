@@ -289,7 +289,9 @@ dependencies = [
  "argon2",
  "chat-common",
  "jsonwebtoken",
+ "rand 0.10.4",
  "serde",
+ "sha2 0.11.1",
  "sqlx",
  "thiserror",
 ]
