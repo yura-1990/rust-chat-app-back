@@ -1,5 +1,6 @@
 mod error;
 mod jwt;
+pub mod lock;
 mod password;
 
 pub use error::AuthError;
@@ -24,6 +25,17 @@ pub struct AvatarSummary {
     pub media_id: i64,
     pub is_active: bool,
     pub created_at_ms: i64,
+}
+
+pub struct SecurityInfo {
+    pub lock_enabled: bool,
+}
+
+pub enum PasscodeVerifyOutcome {
+    Ok,
+    WrongPasscode { attempts_remaining: u32 },
+    ForceLogout,
+    LockedOut { retry_after_ms: i64 },
 }
 
 pub struct AuthService {
@@ -275,6 +287,112 @@ impl AuthService {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Kept separate from `UserSummary`/`UserView` so `lock_enabled` is
+    /// never exposed by a lookup of another user (`/users/lookup`,
+    /// `/users/search`) — only the caller's own `/me` response may see it.
+    pub async fn find_security_info(&self, user_id: i64) -> Result<Option<SecurityInfo>, AuthError> {
+        let row: Option<(bool,)> =
+            sqlx::query_as("select lock_enabled from users where id = $1")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|(lock_enabled,)| SecurityInfo { lock_enabled }))
+    }
+
+    pub async fn verify_passcode(&self, user_id: i64, passcode: &str) -> Result<PasscodeVerifyOutcome, AuthError> {
+        let row: Option<(Option<String>, bool, i32, Option<i64>)> = sqlx::query_as(
+            "select lock_passcode_hash, lock_enabled, lock_failed_attempts, lock_locked_until from users where id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((Some(hash), true, failed_attempts, locked_until)) = row else {
+            return Err(AuthError::LockNotEnabled);
+        };
+
+        if let Some(ms) = locked_until
+            && ms > lock::now_ms()
+        {
+            return Ok(PasscodeVerifyOutcome::LockedOut { retry_after_ms: ms - lock::now_ms() });
+        }
+
+        if password::verify(passcode, &hash).is_ok() {
+            sqlx::query("update users set lock_failed_attempts = 0, lock_locked_until = null where id = $1")
+                .bind(user_id)
+                .execute(&self.pool)
+                .await?;
+            return Ok(PasscodeVerifyOutcome::Ok);
+        }
+
+        let new_attempts = failed_attempts + 1;
+        if new_attempts >= lock::MAX_FAILED_ATTEMPTS {
+            let locked_until = lock::now_ms() + lock::LOCKOUT_MS;
+            sqlx::query("update users set lock_failed_attempts = 0, lock_locked_until = $1 where id = $2")
+                .bind(locked_until)
+                .bind(user_id)
+                .execute(&self.pool)
+                .await?;
+            Ok(PasscodeVerifyOutcome::ForceLogout)
+        } else {
+            sqlx::query("update users set lock_failed_attempts = $1 where id = $2")
+                .bind(new_attempts)
+                .bind(user_id)
+                .execute(&self.pool)
+                .await?;
+            Ok(PasscodeVerifyOutcome::WrongPasscode {
+                attempts_remaining: (lock::MAX_FAILED_ATTEMPTS - new_attempts) as u32,
+            })
+        }
+    }
+
+    pub async fn setup_passcode(
+        &self,
+        user_id: i64,
+        new_passcode: &str,
+        current_passcode: Option<&str>,
+    ) -> Result<PasscodeVerifyOutcome, AuthError> {
+        lock::validate_passcode(new_passcode)?;
+
+        let already_enabled: Option<(bool,)> =
+            sqlx::query_as("select lock_enabled from users where id = $1")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        if already_enabled.map(|(enabled,)| enabled).unwrap_or(false) {
+            let Some(current_passcode) = current_passcode else {
+                return Err(AuthError::PasscodeRequired);
+            };
+            match self.verify_passcode(user_id, current_passcode).await? {
+                PasscodeVerifyOutcome::Ok => {}
+                other => return Ok(other),
+            }
+        }
+
+        let hash = password::hash(new_passcode)?;
+        sqlx::query(
+            "update users set lock_passcode_hash = $1, lock_enabled = true, lock_failed_attempts = 0, lock_locked_until = null where id = $2",
+        )
+        .bind(&hash)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(PasscodeVerifyOutcome::Ok)
+    }
+
+    pub async fn disable_passcode(&self, user_id: i64, current_passcode: &str) -> Result<PasscodeVerifyOutcome, AuthError> {
+        match self.verify_passcode(user_id, current_passcode).await? {
+            PasscodeVerifyOutcome::Ok => {}
+            other => return Ok(other),
+        }
+        sqlx::query(
+            "update users set lock_passcode_hash = null, lock_enabled = false, lock_failed_attempts = 0, lock_locked_until = null where id = $1",
+        )
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(PasscodeVerifyOutcome::Ok)
     }
 }
 

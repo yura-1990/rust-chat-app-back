@@ -18,4 +18,10 @@ pub enum AuthError {
     Database(#[from] sqlx::Error),
     #[error("internal error: {0}")]
     Internal(String),
+    #[error("passcode must be exactly 4 digits")]
+    InvalidPasscode,
+    #[error("current passcode required")]
+    PasscodeRequired,
+    #[error("passcode lock is not enabled")]
+    LockNotEnabled,
 }

@@ -75,6 +75,7 @@ fn auth_error_response(err: AuthError) -> Response {
         AuthError::UsernameTaken | AuthError::HandleTaken => StatusCode::CONFLICT,
         AuthError::InvalidCredentials | AuthError::InvalidToken => StatusCode::UNAUTHORIZED,
         AuthError::WeakPassword | AuthError::InvalidHandle | AuthError::BioTooLong => StatusCode::BAD_REQUEST,
+        AuthError::InvalidPasscode | AuthError::PasscodeRequired | AuthError::LockNotEnabled => StatusCode::BAD_REQUEST,
         AuthError::Database(_) | AuthError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, err.to_string()).into_response()
@@ -862,6 +863,7 @@ pub struct MeResponse {
     pub handle: Option<String>,
     pub bio: Option<String>,
     pub avatar_url: Option<String>,
+    pub lock_enabled: bool,
 }
 
 pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -870,14 +872,21 @@ pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         Err(status) => return status.into_response(),
     };
     match state.auth.find_by_id(claims.user_id).await {
-        Ok(Some(user)) => Json(MeResponse {
-            user_id: user.user_id.to_string(),
-            username: user.username,
-            handle: user.handle,
-            bio: user.bio,
-            avatar_url: user.active_avatar_media_id.map(|id| state.media.avatar_url(id)),
-        })
-        .into_response(),
+        Ok(Some(user)) => {
+            let lock_enabled = match state.auth.find_security_info(claims.user_id).await {
+                Ok(security) => security.map(|s| s.lock_enabled).unwrap_or(false),
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+            Json(MeResponse {
+                user_id: user.user_id.to_string(),
+                username: user.username,
+                handle: user.handle,
+                bio: user.bio,
+                avatar_url: user.active_avatar_media_id.map(|id| state.media.avatar_url(id)),
+                lock_enabled,
+            })
+            .into_response()
+        }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -932,6 +941,68 @@ pub async fn set_bio(
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(AuthError::BioTooLong) => (StatusCode::BAD_REQUEST, "bio must be 500 characters or fewer").into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SetupLockBody {
+    pub passcode: String,
+    pub current_passcode: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct PasscodeBody {
+    pub passcode: String,
+}
+
+fn passcode_outcome_json(outcome: chat_auth::PasscodeVerifyOutcome) -> serde_json::Value {
+    use chat_auth::PasscodeVerifyOutcome::*;
+    match outcome {
+        Ok => serde_json::json!({ "ok": true }),
+        WrongPasscode { attempts_remaining } => {
+            serde_json::json!({ "ok": false, "reason": "wrong_passcode", "attempts_remaining": attempts_remaining })
+        }
+        ForceLogout => serde_json::json!({ "ok": false, "reason": "force_logout" }),
+        LockedOut { retry_after_ms } => {
+            serde_json::json!({ "ok": false, "reason": "locked_out", "retry_after_ms": retry_after_ms })
+        }
+    }
+}
+
+pub async fn setup_lock(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<SetupLockBody>) -> Response {
+    let user_id = match bearer_user(&headers, &state.auth) {
+        Ok(id) => id,
+        Err(status) => return status.into_response(),
+    };
+    match state
+        .auth
+        .setup_passcode(user_id, &body.passcode, body.current_passcode.as_deref())
+        .await
+    {
+        Ok(outcome) => (StatusCode::OK, Json(passcode_outcome_json(outcome))).into_response(),
+        Err(err) => auth_error_response(err),
+    }
+}
+
+pub async fn verify_lock(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<PasscodeBody>) -> Response {
+    let user_id = match bearer_user(&headers, &state.auth) {
+        Ok(id) => id,
+        Err(status) => return status.into_response(),
+    };
+    match state.auth.verify_passcode(user_id, &body.passcode).await {
+        Ok(outcome) => (StatusCode::OK, Json(passcode_outcome_json(outcome))).into_response(),
+        Err(err) => auth_error_response(err),
+    }
+}
+
+pub async fn disable_lock(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<PasscodeBody>) -> Response {
+    let user_id = match bearer_user(&headers, &state.auth) {
+        Ok(id) => id,
+        Err(status) => return status.into_response(),
+    };
+    match state.auth.disable_passcode(user_id, &body.passcode).await {
+        Ok(outcome) => (StatusCode::OK, Json(passcode_outcome_json(outcome))).into_response(),
+        Err(err) => auth_error_response(err),
     }
 }
 

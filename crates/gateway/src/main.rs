@@ -57,6 +57,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/me", get(http::me))
         .route("/me/handle", post(http::set_handle))
         .route("/me/bio", post(http::set_bio))
+        .route("/security/lock/setup", post(http::setup_lock))
+        .route("/security/lock/verify", post(http::verify_lock))
+        .route("/security/lock/disable", post(http::disable_lock))
         .route(
             "/me/avatars",
             post(http::upload_my_avatar)
