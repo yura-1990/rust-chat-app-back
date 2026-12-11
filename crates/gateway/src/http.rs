@@ -1013,6 +1013,7 @@ pub async fn disable_lock(State(state): State<Arc<AppState>>, headers: HeaderMap
 #[derive(Deserialize)]
 pub struct SetEmailBody {
     pub email: String,
+    pub current_passcode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1031,8 +1032,12 @@ pub async fn set_email(State(state): State<Arc<AppState>>, headers: HeaderMap, J
         Ok(id) => id,
         Err(status) => return status.into_response(),
     };
-    match state.auth.set_email(user_id, Some(body.email.as_str())).await {
-        Ok(()) => StatusCode::OK.into_response(),
+    match state
+        .auth
+        .set_email(user_id, Some(body.email.as_str()), body.current_passcode.as_deref())
+        .await
+    {
+        Ok(outcome) => (StatusCode::OK, Json(passcode_outcome_json(outcome))).into_response(),
         Err(err) => auth_error_response(err),
     }
 }

@@ -305,12 +305,39 @@ impl AuthService {
     /// Minimal shape-only validation (non-empty, has `@` and `.`, ≤254
     /// chars) — this app never sends real email, so there's no delivery
     /// feedback loop to catch a malformed address anyway.
-    pub async fn set_email(&self, user_id: i64, email: Option<&str>) -> Result<(), AuthError> {
+    ///
+    /// When the lock is on, pointing the recovery email at an address the
+    /// bearer token holder controls is equivalent to resetting the PIN
+    /// without ever guessing it — so changing it then requires the current
+    /// passcode, verified through the same shared attempt counter
+    /// `verify_passcode` already enforces for `/verify`/`/disable`.
+    pub async fn set_email(
+        &self,
+        user_id: i64,
+        email: Option<&str>,
+        current_passcode: Option<&str>,
+    ) -> Result<PasscodeVerifyOutcome, AuthError> {
         if let Some(email) = email
             && !is_valid_email(email)
         {
             return Err(AuthError::InvalidEmail);
         }
+
+        let lock_enabled = self
+            .find_security_info(user_id)
+            .await?
+            .map(|security| security.lock_enabled)
+            .unwrap_or(false);
+        if lock_enabled {
+            let Some(current_passcode) = current_passcode else {
+                return Err(AuthError::PasscodeRequired);
+            };
+            match self.verify_passcode(user_id, current_passcode).await? {
+                PasscodeVerifyOutcome::Ok => {}
+                other => return Ok(other),
+            }
+        }
+
         sqlx::query("update users set email = $1 where id = $2")
             .bind(email)
             .bind(user_id)
@@ -323,7 +350,7 @@ impl AuthService {
                     AuthError::Database(err)
                 }
             })?;
-        Ok(())
+        Ok(PasscodeVerifyOutcome::Ok)
     }
 
     /// Always `Ok(())` whether or not `email` matches a user — the HTTP
@@ -388,12 +415,20 @@ impl AuthService {
         Ok(())
     }
 
+    /// Locks the user's row for the duration of the check-then-update
+    /// (`for update` inside a transaction) so concurrent `/verify` calls
+    /// serialize instead of racing the read-then-write on
+    /// `lock_failed_attempts` — without this, N parallel requests can each
+    /// read the same pre-increment count and all slip past the lockout.
     pub async fn verify_passcode(&self, user_id: i64, passcode: &str) -> Result<PasscodeVerifyOutcome, AuthError> {
+        lock::validate_passcode(passcode)?;
+
+        let mut tx = self.pool.begin().await?;
         let row: Option<(Option<String>, bool, i32, Option<i64>)> = sqlx::query_as(
-            "select lock_passcode_hash, lock_enabled, lock_failed_attempts, lock_locked_until from users where id = $1",
+            "select lock_passcode_hash, lock_enabled, lock_failed_attempts, lock_locked_until from users where id = $1 for update",
         )
         .bind(user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
         let Some((Some(hash), true, failed_attempts, locked_until)) = row else {
             return Err(AuthError::LockNotEnabled);
@@ -408,30 +443,33 @@ impl AuthService {
         if password::verify(passcode, &hash).is_ok() {
             sqlx::query("update users set lock_failed_attempts = 0, lock_locked_until = null where id = $1")
                 .bind(user_id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
+            tx.commit().await?;
             return Ok(PasscodeVerifyOutcome::Ok);
         }
 
         let new_attempts = failed_attempts + 1;
-        if new_attempts >= lock::MAX_FAILED_ATTEMPTS {
+        let outcome = if new_attempts >= lock::MAX_FAILED_ATTEMPTS {
             let locked_until = lock::now_ms() + lock::LOCKOUT_MS;
             sqlx::query("update users set lock_failed_attempts = 0, lock_locked_until = $1 where id = $2")
                 .bind(locked_until)
                 .bind(user_id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
-            Ok(PasscodeVerifyOutcome::ForceLogout)
+            PasscodeVerifyOutcome::ForceLogout
         } else {
             sqlx::query("update users set lock_failed_attempts = $1 where id = $2")
                 .bind(new_attempts)
                 .bind(user_id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
-            Ok(PasscodeVerifyOutcome::WrongPasscode {
+            PasscodeVerifyOutcome::WrongPasscode {
                 attempts_remaining: (lock::MAX_FAILED_ATTEMPTS - new_attempts) as u32,
-            })
-        }
+            }
+        };
+        tx.commit().await?;
+        Ok(outcome)
     }
 
     pub async fn setup_passcode(
