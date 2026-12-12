@@ -2,6 +2,7 @@ mod config;
 mod http;
 mod link_preview;
 mod media;
+mod secret;
 mod state;
 mod ws;
 
@@ -57,6 +58,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/me", get(http::me))
         .route("/me/handle", post(http::set_handle))
         .route("/me/bio", post(http::set_bio))
+        .route("/secret/keys/me", get(secret::get_my_keys).post(secret::create_my_keys))
+        .route("/secret/keys/me/rewrap", post(secret::rewrap_my_keys))
+        .route("/secret/keys/{user_id}", get(secret::get_public_key))
         .route("/security/lock/setup", post(http::setup_lock))
         .route("/security/lock/verify", post(http::verify_lock))
         .route("/security/lock/disable", post(http::disable_lock))

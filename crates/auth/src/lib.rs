@@ -90,6 +90,16 @@ impl AuthService {
         Ok((user_id, token))
     }
 
+    pub async fn verify_account_password(&self, user_id: i64, password: &str) -> Result<(), AuthError> {
+        let row: Option<(String,)> = sqlx::query_as("select password_hash from users where id = $1")
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let (hash,) = row.ok_or(AuthError::InvalidCredentials)?;
+        password::verify(password, &hash)?;
+        Ok(())
+    }
+
     pub fn verify_token(&self, token: &str) -> Result<Claims, AuthError> {
         jwt::verify(&self.jwt_secret, token)
     }

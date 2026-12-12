@@ -70,7 +70,7 @@ fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64
 }
 
-fn auth_error_response(err: AuthError) -> Response {
+pub(crate) fn auth_error_response(err: AuthError) -> Response {
     let status = match err {
         AuthError::UsernameTaken | AuthError::HandleTaken => StatusCode::CONFLICT,
         AuthError::InvalidCredentials | AuthError::InvalidToken => StatusCode::UNAUTHORIZED,

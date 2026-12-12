@@ -30,6 +30,82 @@ pub fn is_valid_secret_body(body: &str) -> bool {
     iv.len() == IV_B64_LEN && is_b64(iv) && is_b64(ct)
 }
 
+use crate::{now_ms, ChatError, ChatService};
+
+#[derive(Debug, Clone)]
+pub struct SecretKeyBundle {
+    pub public_key: String,
+    pub secret_wrap: String,
+    pub secret_salt: String,
+    pub account_wrap: String,
+    pub account_salt: String,
+    pub kdf_iterations: i32,
+}
+
+impl ChatService {
+    pub async fn get_secret_keys(&self, user_id: i64) -> Result<Option<SecretKeyBundle>, ChatError> {
+        let row: Option<(String, String, String, String, String, i32)> = sqlx::query_as(
+            "select public_key, secret_wrap, secret_salt, account_wrap, account_salt, kdf_iterations \
+             from user_secret_keys where user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(
+            |(public_key, secret_wrap, secret_salt, account_wrap, account_salt, kdf_iterations)| SecretKeyBundle {
+                public_key,
+                secret_wrap,
+                secret_salt,
+                account_wrap,
+                account_salt,
+                kdf_iterations,
+            },
+        ))
+    }
+
+    /// Returns `false` when the user already has a bundle.
+    pub async fn create_secret_keys(&self, user_id: i64, b: &SecretKeyBundle) -> Result<bool, ChatError> {
+        let res = sqlx::query(
+            "insert into user_secret_keys \
+             (user_id, public_key, secret_wrap, secret_salt, account_wrap, account_salt, kdf_iterations, created_at_ms, updated_at_ms) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $8) on conflict (user_id) do nothing",
+        )
+        .bind(user_id)
+        .bind(&b.public_key)
+        .bind(&b.secret_wrap)
+        .bind(&b.secret_salt)
+        .bind(&b.account_wrap)
+        .bind(&b.account_salt)
+        .bind(b.kdf_iterations)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Returns `false` when the user has no bundle.
+    pub async fn rewrap_secret_keys(&self, user_id: i64, secret_wrap: &str, secret_salt: &str) -> Result<bool, ChatError> {
+        let res = sqlx::query(
+            "update user_secret_keys set secret_wrap = $2, secret_salt = $3, updated_at_ms = $4 where user_id = $1",
+        )
+        .bind(user_id)
+        .bind(secret_wrap)
+        .bind(secret_salt)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    pub async fn secret_public_key(&self, user_id: i64) -> Result<Option<String>, ChatError> {
+        let row: Option<(String,)> = sqlx::query_as("select public_key from user_secret_keys where user_id = $1")
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
