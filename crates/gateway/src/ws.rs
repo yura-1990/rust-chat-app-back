@@ -272,6 +272,21 @@ async fn subscribe_to_chat(state: &Arc<AppState>, chat_id: i64, tx: mpsc::Sender
     }
 }
 
+/// Secret chats carry only an encrypted text body: no media, reply, forward
+/// or media-group references, and the text must be a valid `sc1.` payload.
+fn secret_send_violation(m: &SendMessage) -> Option<&'static str> {
+    if m.media.is_some()
+        || m.reply_to_id != 0
+        || m.forwarded_from.is_some()
+        || m.media_group_id != 0
+        || !chat_service::secret::is_valid_secret_body(&m.text)
+    {
+        Some("secret chats accept encrypted text only")
+    } else {
+        None
+    }
+}
+
 /// Persists the message, then publishes it to NATS instead of replying on
 /// this socket directly — the sender gets their own copy back through the
 /// same subscription every other member uses, so every client (including
@@ -299,6 +314,11 @@ async fn handle_send_message(state: &AppState, user_id: i64, send_message: SendM
         Ok(Some(kind)) if kind == "channel" => {
             if !matches!(my_role.as_str(), "owner" | "admin") {
                 return Err(error_envelope(403, "only channel admins can post here"));
+            }
+        }
+        Ok(Some(kind)) if kind == "secret" => {
+            if let Some(msg) = secret_send_violation(&send_message) {
+                return Err(error_envelope(400, msg));
             }
         }
         Ok(_) => {}
@@ -423,6 +443,17 @@ async fn handle_edit_message(state: &AppState, user_id: i64, edit_message: EditM
         Ok(false) => return Err(error_envelope(403, "not a member of this chat")),
         Err(err) => {
             tracing::error!(?err, "membership check failed");
+            return Err(error_envelope(500, "database error"));
+        }
+    }
+
+    match state.chat.chat_kind(chat_id).await {
+        Ok(Some(kind)) if kind == "secret" => {
+            return Err(error_envelope(403, "secret chat messages cannot be edited"));
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::error!(?err, "chat kind check failed");
             return Err(error_envelope(500, "database error"));
         }
     }
@@ -559,4 +590,40 @@ async fn send_direct(tx: &mpsc::Sender<Vec<u8>>, envelope: &Envelope) -> Result<
 
 fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok_msg() -> SendMessage {
+        SendMessage {
+            text: "sc1.AAAAAAAAAAAAAAAA.QUJD".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn secret_send_accepts_plain_encrypted_text() {
+        assert_eq!(secret_send_violation(&ok_msg()), None);
+    }
+
+    #[test]
+    fn secret_send_rejects_plaintext_and_references() {
+        let mut m = ok_msg();
+        m.text = "hi".into();
+        assert!(secret_send_violation(&m).is_some());
+        let mut m = ok_msg();
+        m.reply_to_id = 5;
+        assert!(secret_send_violation(&m).is_some());
+        let mut m = ok_msg();
+        m.media_group_id = 5;
+        assert!(secret_send_violation(&m).is_some());
+        let mut m = ok_msg();
+        m.media = Some(Default::default());
+        assert!(secret_send_violation(&m).is_some());
+        let mut m = ok_msg();
+        m.forwarded_from = Some(Default::default());
+        assert!(secret_send_violation(&m).is_some());
+    }
 }

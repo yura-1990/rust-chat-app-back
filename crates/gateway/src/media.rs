@@ -291,6 +291,10 @@ pub async fn upload(
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 
+    if let Some(resp) = crate::http::reject_if_secret(&state, chat_id).await {
+        return resp;
+    }
+
     if !["image", "file", "round_video", "video", "voice"].contains(&query.kind.as_str()) {
         return (StatusCode::BAD_REQUEST, "kind must be image, file, round_video, video, or voice").into_response();
     }
@@ -426,6 +430,10 @@ pub async fn forward(
             Ok(false) => return StatusCode::FORBIDDEN.into_response(),
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
+    }
+
+    if let Some(resp) = crate::http::reject_if_secret(&state, dest_chat_id).await {
+        return resp;
     }
 
     let Some((kind, mime, name, size)) = state

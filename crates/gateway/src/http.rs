@@ -1123,6 +1123,16 @@ pub async fn list_chats(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     }
 }
 
+/// Secret chats are only removed via `DELETE /secret/chats/{id}` and carry no
+/// pins, so the other per-chat mutation endpoints refuse them with 403.
+pub(crate) async fn reject_if_secret(state: &AppState, chat_id: i64) -> Option<Response> {
+    match state.chat.chat_kind(chat_id).await {
+        Ok(Some(kind)) if kind == "secret" => Some(StatusCode::FORBIDDEN.into_response()),
+        Ok(_) => None,
+        Err(_) => Some(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    }
+}
+
 /// Clears the caller's own view of this chat's history — see
 /// `ChatService::clear_chat`. The other member's copy is untouched.
 pub async fn clear_chat(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(chat_id): Path<i64>) -> Response {
@@ -1134,6 +1144,9 @@ pub async fn clear_chat(State(state): State<Arc<AppState>>, headers: HeaderMap, 
         Ok(true) => {}
         Ok(false) => return StatusCode::FORBIDDEN.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+    if let Some(resp) = reject_if_secret(&state, chat_id).await {
+        return resp;
     }
     match state.chat.clear_chat(chat_id, user_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -1159,6 +1172,9 @@ pub async fn pin_message(
         Ok(true) => {}
         Ok(false) => return StatusCode::FORBIDDEN.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+    if let Some(resp) = reject_if_secret(&state, chat_id).await {
+        return resp;
     }
     match state.chat.pin_message(chat_id, message_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -1243,6 +1259,9 @@ pub async fn archive_chat(State(state): State<Arc<AppState>>, headers: HeaderMap
         Ok(false) => return StatusCode::FORBIDDEN.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+    if let Some(resp) = reject_if_secret(&state, chat_id).await {
+        return resp;
+    }
     match state.chat.archive_chat(chat_id, user_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -1275,6 +1294,9 @@ pub async fn leave_chat(State(state): State<Arc<AppState>>, headers: HeaderMap, 
         Ok(true) => {}
         Ok(false) => return StatusCode::FORBIDDEN.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+    if let Some(resp) = reject_if_secret(&state, chat_id).await {
+        return resp;
     }
     match state.chat.leave_chat(chat_id, user_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
