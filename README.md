@@ -1,5 +1,95 @@
 # media — realtime chat backend
 
+## Quick start (fresh machine, branch `secret-chat`)
+
+Everything needed to run backend + frontend from scratch. Repos are
+siblings: `connect/rust-chat-app-back` and `connect/next-chat-app-front`.
+
+### 1. Install once
+
+| Tool | Why | Install |
+| --- | --- | --- |
+| Rust (stable) | gateway | https://rustup.rs (Windows: also VS Build Tools "Desktop development with C++", see Troubleshooting) |
+| `protoc` | compiles `proto/chat.proto` | `scoop install protobuf` or zip from GitHub, then set `PROTOC` (see Troubleshooting) |
+| Postgres 15+ | DB | Docker, Laragon, or installer |
+| NATS server | realtime fan-out | `scoop install nats-server` / `brew install nats-server` / Docker |
+| Bun | frontend | https://bun.sh |
+
+Docker shortcut for Postgres + NATS (+ MinIO/Dragonfly, not required yet):
+`docker compose up -d` — Postgres is then `postgres://chat:chat_dev_only@127.0.0.1:5432/chat`.
+
+### 2. Get the code
+
+```sh
+git clone <backend remote> rust-chat-app-back
+git clone <frontend remote> next-chat-app-front
+cd rust-chat-app-back  && git checkout secret-chat && cd ..
+cd next-chat-app-front && git checkout secret-chat && cd ..
+```
+
+### 3. Backend
+
+```sh
+cd rust-chat-app-back
+cp .env.example .env
+# edit .env: DATABASE_URL to your Postgres (db must exist: createdb chat),
+#            JWT_SECRET to any long random string
+nats-server -p 4222            # separate terminal (skip if using docker compose)
+cargo run -p gateway           # applies all migrations automatically on start
+# check: http://127.0.0.1:8080/health -> ok
+```
+
+### 4. Frontend
+
+```sh
+cd next-chat-app-front
+bun install
+bun dev                        # http://localhost:3000
+```
+
+Frontend talks to `http://127.0.0.1:8080` / `ws://127.0.0.1:8080/ws` by
+default. Different gateway address? Create `next-chat-app-front/.env.local`:
+
+```sh
+NEXT_PUBLIC_GATEWAY_HTTP_URL=http://127.0.0.1:8080
+NEXT_PUBLIC_GATEWAY_WS_URL=ws://127.0.0.1:8080/ws
+```
+
+### 5. Use it
+
+Register two accounts (two browsers, or one normal + one private window),
+open a direct chat, then:
+
+- **App Lock**: Settings → App Lock.
+- **Secret chat**: Settings → Secret Chat → turn on, set secret password.
+  Then in a direct chat's "…" menu → "Secret chat". Both users need
+  a secret password set. Forgot it → "Forgot secret chat password" (asks
+  the account password, keeps history).
+- **Reply / edit / pin / delete**: message menu. Pin and delete ask
+  "Also pin/delete for <partner>" in 1:1 chats.
+
+### 6. Tests
+
+```sh
+cargo test --workspace                 # backend
+cd ../next-chat-app-front && bun test lib/secret && bunx tsc --noEmit
+```
+
+### Gotchas
+
+- **Don't share one DB between `master` and `secret-chat`.** This branch adds
+  migrations `0013`–`0019`+. If a DB has them applied and you run `master`,
+  the gateway fails with `migration N was previously applied but is missing`.
+  Use a separate DB per branch (e.g. `createdb chat_secret` and point
+  `DATABASE_URL` at it).
+- After pulling new migrations, if `cargo run` still says a migration is
+  missing, touch `crates/gateway/src/main.rs` to force `sqlx::migrate!` to
+  re-embed the folder.
+- Work in progress on this branch (see `docs/superpowers/specs/`):
+  secret-chat hide/show messages (Part A) is in progress; burning photos
+  (Part B), anti-screenshot measures and the performance fixes from the
+  perf study are not started yet.
+
 Telegram-scale realtime chat backend. See the companion plan for full
 architecture reasoning (DB choices, scaling path, security model).
 
