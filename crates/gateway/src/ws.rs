@@ -499,9 +499,10 @@ async fn handle_edit_message(state: &AppState, user_id: i64, edit_message: EditM
     })
 }
 
-/// Deletes are author-only, "for everyone" (there's no delete-for-me-only
-/// on messages — that's what `clear_chat` is for), and soft: the row and
-/// its id stay so reply quotes pointing at it keep resolving to a
+/// Delete "for everyone": author-only in groups/channels, but either
+/// participant may delete any message in a 1:1 (`direct`/`secret`) chat.
+/// Delete-for-me-only is the HTTP `.../hide` route. Deletes are soft: the
+/// row and its id stay so reply quotes pointing at it keep resolving to a
 /// tombstone instead of breaking.
 async fn handle_delete_message(state: &AppState, user_id: i64, delete_message: DeleteMessage) -> Result<(), Envelope> {
     let chat_id = delete_message.chat_id as i64;
@@ -521,7 +522,7 @@ async fn handle_delete_message(state: &AppState, user_id: i64, delete_message: D
         error_envelope(500, "failed to delete message")
     })?;
     let Some(deleted) = deleted else {
-        return Err(error_envelope(404, "message not found, already deleted, or not yours"));
+        return Err(error_envelope(404, "message not found, already deleted, or not allowed"));
     };
 
     if let Some(old_media) = deleted.old_media {

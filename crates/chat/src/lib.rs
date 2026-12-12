@@ -560,7 +560,8 @@ impl ChatService {
                        false as is_group, false as is_channel, null::text as title, null::text as description, u.active_avatar_media_id as avatar_media_id, 2::bigint as member_count,
                        null::text as handle, null::text as my_role,
                        (select count(*) from messages um where um.chat_id = c.id and um.author_id <> $1 and um.deleted_at_ms is null
-                        and um.id > greatest(coalesce(me.last_read_message_id, 0), coalesce(me.cleared_before_id, 0))) as unread_count
+                        and um.id > greatest(coalesce(me.last_read_message_id, 0), coalesce(me.cleared_before_id, 0))
+                        and not exists (select 1 from hidden_messages hm where hm.user_id = $1 and hm.message_id = um.id)) as unread_count
                 from chats c
                 join chat_members me on me.chat_id = c.id and me.user_id = $1 and me.left_at_ms is null
                 join chat_members other on other.chat_id = c.id and other.user_id <> $1
@@ -568,6 +569,7 @@ impl ChatService {
                 left join lateral (
                     select body, created_at_ms, media_kind, deleted_at_ms from messages m
                     where m.chat_id = c.id and m.id > coalesce(me.cleared_before_id, 0)
+                      and not exists (select 1 from hidden_messages hm where hm.user_id = $1 and hm.message_id = m.id)
                     order by m.id desc limit 1
                 ) lm on true
                 where c.kind = 'direct'
@@ -801,6 +803,7 @@ impl ChatService {
                 sqlx::query_as(&format!(
                     "select {MESSAGE_COLUMNS} {FROM}
                      where m.chat_id = $1 and m.id > coalesce(cm.cleared_before_id, 0) and m.id < $3
+                       and not exists (select 1 from hidden_messages hm where hm.user_id = $2 and hm.message_id = m.id)
                      order by m.id desc limit $4",
                 ))
                 .bind(chat_id)
@@ -814,6 +817,7 @@ impl ChatService {
                 sqlx::query_as(&format!(
                     "select {MESSAGE_COLUMNS} {FROM}
                      where m.chat_id = $1 and m.id > coalesce(cm.cleared_before_id, 0)
+                       and not exists (select 1 from hidden_messages hm where hm.user_id = $2 and hm.message_id = m.id)
                      order by m.id desc limit $3",
                 ))
                 .bind(chat_id)
@@ -893,9 +897,11 @@ impl ChatService {
             "select {MESSAGE_COLUMNS}
              from messages m
              left join messages r on r.id = m.reply_to_id and r.chat_id = m.chat_id
-             where m.chat_id = $1 and m.pinned_at_ms is not null and m.deleted_at_ms is null",
+             where m.chat_id = $1 and m.pinned_at_ms is not null and m.deleted_at_ms is null
+               and not exists (select 1 from hidden_messages hm where hm.user_id = $2 and hm.message_id = m.id)",
         ))
         .bind(chat_id)
+        .bind(user_id)
         .fetch_all(&self.pool)
         .await?;
         let personal: Vec<PersonalPinRow> = sqlx::query_as(&format!(
@@ -924,6 +930,38 @@ impl ChatService {
             })
             .collect();
         Ok(merge_pins(shared, personal))
+    }
+
+    /// "Delete for me": hides one message from `user_id`'s own views only
+    /// (history, pins, previews, unread). Idempotent; also drops the user's
+    /// personal pin of it. `false` if the message isn't in `chat_id`.
+    /// Callers must `is_member`-gate and restrict to 1:1 chats.
+    pub async fn hide_message(&self, user_id: i64, chat_id: i64, message_id: i64) -> Result<bool, ChatError> {
+        sqlx::query(
+            "insert into hidden_messages (user_id, chat_id, message_id, hidden_at_ms)
+             select $1, chat_id, id, $4 from messages
+             where id = $3 and chat_id = $2
+             on conflict (user_id, message_id) do nothing",
+        )
+        .bind(user_id)
+        .bind(chat_id)
+        .bind(message_id)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        let hidden: i64 = sqlx::query_scalar(
+            "select count(*) from hidden_messages where user_id = $1 and chat_id = $2 and message_id = $3",
+        )
+        .bind(user_id)
+        .bind(chat_id)
+        .bind(message_id)
+        .fetch_one(&self.pool)
+        .await?;
+        if hidden == 0 {
+            return Ok(false);
+        }
+        self.unpin_message_personal(user_id, chat_id, message_id).await?;
+        Ok(true)
     }
 
     /// Hides every message currently in the chat from this caller's future
@@ -1033,7 +1071,9 @@ impl ChatService {
         Ok(row.map(|(id,)| (id, text, edited_at_ms)))
     }
 
-    /// Soft-deletes a message "for everyone": the row stays (so ordering
+    /// Soft-deletes a message "for everyone". Allowed for the author, or for
+    /// either participant of a 1:1 (`direct` / `secret`) chat. The caller's
+    /// chat membership must already be checked. The row stays (so ordering
     /// and reply quotes pointing at it keep working — they just resolve to
     /// a tombstone), but `body` and every media_* column are scrubbed. The
     /// media's pre-delete kind/id (if any) comes back so the caller can
@@ -1070,7 +1110,12 @@ impl ChatService {
             return Ok(None);
         };
         if author_id != caller_id {
-            return Ok(None);
+            // In a 1:1 chat either participant may delete any message for
+            // everyone (Telegram behaviour); groups/channels stay author-only.
+            let kind = self.chat_kind(chat_id).await?;
+            if !matches!(kind.as_deref(), Some("direct") | Some("secret")) {
+                return Ok(None);
+            }
         }
 
         let deleted_at_ms = now_ms();

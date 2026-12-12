@@ -1233,6 +1233,34 @@ pub async fn unpin_message(
     }
 }
 
+/// "Delete for me": hides one message from the caller's own views only.
+/// 1:1 chats (`direct`/`secret`) only; nobody else is told.
+pub async fn hide_message(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((chat_id, message_id)): Path<(i64, i64)>,
+) -> Response {
+    let user_id = match bearer_user(&headers, &state.auth) {
+        Ok(id) => id,
+        Err(status) => return status.into_response(),
+    };
+    match state.chat.is_member(chat_id, user_id).await {
+        Ok(true) => {}
+        Ok(false) => return StatusCode::FORBIDDEN.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+    match state.chat.chat_kind(chat_id).await {
+        Ok(Some(kind)) if kind == "direct" || kind == "secret" => {}
+        Ok(_) => return (StatusCode::BAD_REQUEST, "hide is only available in 1:1 chats").into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+    match state.chat.hide_message(user_id, chat_id, message_id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 /// The chat's shared pins plus the caller's personal ones (`personal:
 /// true`), newest pin first — what the frontend's pinned-message bar
 /// cycles through on repeated clicks.

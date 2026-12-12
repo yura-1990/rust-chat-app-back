@@ -103,6 +103,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/chats/{chat_id}/pinned", get(http::list_pinned_messages))
         .route("/chats/{chat_id}/messages/{message_id}/pin", post(http::pin_message))
         .route("/chats/{chat_id}/messages/{message_id}/unpin", post(http::unpin_message))
+        .route("/chats/{chat_id}/messages/{message_id}/hide", post(http::hide_message))
         .route("/chats/{chat_id}/clear", post(http::clear_chat))
         .route("/chats/{chat_id}/read", post(http::mark_chat_read))
         .route("/chats/{chat_id}/archive", post(http::archive_chat))

@@ -199,7 +199,8 @@ impl ChatService {
             "select c.id as chat_id, u.id as partner_id, u.username as partner_username,
                     u.active_avatar_media_id as partner_avatar_media_id,
                     (select count(*) from messages um where um.chat_id = c.id and um.author_id <> $1 and um.deleted_at_ms is null
-                     and um.id > greatest(coalesce(me.last_read_message_id, 0), coalesce(me.cleared_before_id, 0))) as unread_count,
+                     and um.id > greatest(coalesce(me.last_read_message_id, 0), coalesce(me.cleared_before_id, 0))
+                     and not exists (select 1 from hidden_messages hm where hm.user_id = $1 and hm.message_id = um.id)) as unread_count,
                     lm.body as last_body, lm.author_id as last_author_id, lm.created_at_ms as last_created_at_ms
              from chats c
              join chat_members me on me.chat_id = c.id and me.user_id = $1 and me.left_at_ms is null
@@ -208,6 +209,7 @@ impl ChatService {
              left join lateral (
                  select body, author_id, created_at_ms from messages m
                  where m.chat_id = c.id and m.deleted_at_ms is null and m.id > coalesce(me.cleared_before_id, 0)
+                   and not exists (select 1 from hidden_messages hm where hm.user_id = $1 and hm.message_id = m.id)
                  order by m.id desc limit 1
              ) lm on true
              where c.kind = 'secret'
