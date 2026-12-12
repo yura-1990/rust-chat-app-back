@@ -909,7 +909,8 @@ impl ChatService {
              from personal_pins pp
              join messages m on m.id = pp.message_id and m.chat_id = pp.chat_id
              left join messages r on r.id = m.reply_to_id and r.chat_id = m.chat_id
-             where pp.user_id = $2 and pp.chat_id = $1 and m.deleted_at_ms is null",
+             where pp.user_id = $2 and pp.chat_id = $1 and m.deleted_at_ms is null
+               and not exists (select 1 from hidden_messages hm where hm.user_id = $2 and hm.message_id = m.id)",
         ))
         .bind(chat_id)
         .bind(user_id)
@@ -937,6 +938,7 @@ impl ChatService {
     /// personal pin of it. `false` if the message isn't in `chat_id`.
     /// Callers must `is_member`-gate and restrict to 1:1 chats.
     pub async fn hide_message(&self, user_id: i64, chat_id: i64, message_id: i64) -> Result<bool, ChatError> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "insert into hidden_messages (user_id, chat_id, message_id, hidden_at_ms)
              select $1, chat_id, id, $4 from messages
@@ -947,7 +949,7 @@ impl ChatService {
         .bind(chat_id)
         .bind(message_id)
         .bind(now_ms())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
         let hidden: i64 = sqlx::query_scalar(
             "select count(*) from hidden_messages where user_id = $1 and chat_id = $2 and message_id = $3",
@@ -955,12 +957,18 @@ impl ChatService {
         .bind(user_id)
         .bind(chat_id)
         .bind(message_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
         if hidden == 0 {
             return Ok(false);
         }
-        self.unpin_message_personal(user_id, chat_id, message_id).await?;
+        sqlx::query("delete from personal_pins where user_id = $1 and chat_id = $2 and message_id = $3")
+            .bind(user_id)
+            .bind(chat_id)
+            .bind(message_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(true)
     }
 
@@ -1113,7 +1121,7 @@ impl ChatService {
             // In a 1:1 chat either participant may delete any message for
             // everyone (Telegram behaviour); groups/channels stay author-only.
             let kind = self.chat_kind(chat_id).await?;
-            if !matches!(kind.as_deref(), Some("direct") | Some("secret")) {
+            if !kind.as_deref().is_some_and(is_one_to_one_kind) {
                 return Ok(None);
             }
         }
@@ -1282,6 +1290,13 @@ fn merge_pins<T>(shared: Vec<(i64, i64, T)>, personal: Vec<(i64, i64, T)>) -> Ve
     all.into_iter().map(|(_, _, t, personal)| (t, personal)).collect()
 }
 
+/// Chat kinds where either participant may delete any message for everyone
+/// and may hide messages for themselves; groups/channels/self stay
+/// author-only with no hide.
+pub fn is_one_to_one_kind(kind: &str) -> bool {
+    matches!(kind, "direct" | "secret")
+}
+
 fn row_to_message(row: MessageRow, is_secret_chat: bool) -> Message {
     let media = row.media_id.map(|media_id| MediaRef {
         media_id,
@@ -1356,6 +1371,15 @@ mod tests {
         let out = truncate_preview(&long, false);
         assert_eq!(out.chars().count(), REPLY_PREVIEW_MAX_CHARS + 1);
         assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn one_to_one_kinds_gate_partner_delete_and_hide() {
+        assert!(is_one_to_one_kind("direct"));
+        assert!(is_one_to_one_kind("secret"));
+        for kind in ["group", "channel", "self", ""] {
+            assert!(!is_one_to_one_kind(kind), "{kind} must stay author-only");
+        }
     }
 
     #[test]

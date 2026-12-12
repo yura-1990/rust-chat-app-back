@@ -1250,7 +1250,7 @@ pub async fn hide_message(
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
     match state.chat.chat_kind(chat_id).await {
-        Ok(Some(kind)) if kind == "direct" || kind == "secret" => {}
+        Ok(Some(kind)) if chat_service::is_one_to_one_kind(&kind) => {}
         Ok(_) => return (StatusCode::BAD_REQUEST, "hide is only available in 1:1 chats").into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
