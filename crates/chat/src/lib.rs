@@ -1,4 +1,5 @@
 mod error;
+pub mod secret;
 
 pub use error::ChatError;
 
