@@ -272,11 +272,12 @@ async fn subscribe_to_chat(state: &Arc<AppState>, chat_id: i64, tx: mpsc::Sender
     }
 }
 
-/// Secret chats carry only an encrypted text body: no media, reply, forward
-/// or media-group references, and the text must be a valid `sc1.` payload.
+/// Secret chats carry only an encrypted text body: no media, forward or
+/// media-group references, and the text must be a valid `sc1.` payload.
+/// Replies are allowed — the reply preview is the quoted message's own
+/// `sc1.` ciphertext, so the server still never sees plaintext.
 fn secret_send_violation(m: &SendMessage) -> Option<&'static str> {
     if m.media.is_some()
-        || m.reply_to_id != 0
         || m.forwarded_from.is_some()
         || m.media_group_id != 0
         || !chat_service::secret::is_valid_secret_body(&m.text)
@@ -284,6 +285,16 @@ fn secret_send_violation(m: &SendMessage) -> Option<&'static str> {
         Some("secret chats accept encrypted text only")
     } else {
         None
+    }
+}
+
+/// A secret chat's edit replaces the body with new ciphertext — it must be a
+/// valid `sc1.` payload, never plaintext.
+fn secret_edit_violation(text: &str) -> Option<&'static str> {
+    if chat_service::secret::is_valid_secret_body(text) {
+        None
+    } else {
+        Some("secret chats accept encrypted text only")
     }
 }
 
@@ -449,7 +460,9 @@ async fn handle_edit_message(state: &AppState, user_id: i64, edit_message: EditM
 
     match state.chat.chat_kind(chat_id).await {
         Ok(Some(kind)) if kind == "secret" => {
-            return Err(error_envelope(403, "secret chat messages cannot be edited"));
+            if let Some(msg) = secret_edit_violation(&edit_message.text) {
+                return Err(error_envelope(400, msg));
+            }
         }
         Ok(_) => {}
         Err(err) => {
@@ -609,12 +622,23 @@ mod tests {
     }
 
     #[test]
+    fn secret_edit_accepts_encrypted_text_only() {
+        assert_eq!(secret_edit_violation("sc1.AAAAAAAAAAAAAAAA.QUJD"), None);
+        assert!(secret_edit_violation("plain edit").is_some());
+        assert!(secret_edit_violation("").is_some());
+    }
+
+    #[test]
+    fn secret_send_allows_reply_to() {
+        let mut m = ok_msg();
+        m.reply_to_id = 5;
+        assert_eq!(secret_send_violation(&m), None);
+    }
+
+    #[test]
     fn secret_send_rejects_plaintext_and_references() {
         let mut m = ok_msg();
         m.text = "hi".into();
-        assert!(secret_send_violation(&m).is_some());
-        let mut m = ok_msg();
-        m.reply_to_id = 5;
         assert!(secret_send_violation(&m).is_some());
         let mut m = ok_msg();
         m.media_group_id = 5;

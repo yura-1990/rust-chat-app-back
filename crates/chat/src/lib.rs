@@ -62,7 +62,9 @@ pub struct Message {
 const REPLY_PREVIEW_MAX_CHARS: usize = 160;
 
 fn truncate_preview(text: &str) -> String {
-    if text.chars().count() <= REPLY_PREVIEW_MAX_CHARS {
+    // A secret chat's body is `sc1.` ciphertext (size-capped by
+    // MAX_SECRET_BODY); cutting it would make the quote undecryptable.
+    if text.chars().count() <= REPLY_PREVIEW_MAX_CHARS || secret::is_valid_secret_body(text) {
         return text.to_string();
     }
     let truncated: String = text.chars().take(REPLY_PREVIEW_MAX_CHARS).collect();
@@ -697,6 +699,15 @@ impl ChatService {
         forwarded_from: Option<ForwardedFromRef>,
         kind: &str,
     ) -> Result<Message, ChatError> {
+        // Resolved before the insert: a reply target must live in this same
+        // chat. A foreign (or nonexistent) `reply_to_id` is dropped rather
+        // than persisted, so no later read path can quote across chats.
+        let reply_preview = match reply_to_id {
+            Some(reply_to_id) => self.reply_preview(chat_id, reply_to_id).await?,
+            None => None,
+        };
+        let reply_to_id = reply_preview.as_ref().map(|r| r.message_id);
+
         let id = self.ids.next_id();
         let created_at_ms = now_ms();
         sqlx::query(
@@ -724,11 +735,6 @@ impl ChatService {
         .bind(kind)
         .execute(&self.pool)
         .await?;
-
-        let reply_preview = match reply_to_id {
-            Some(reply_to_id) => self.reply_preview(chat_id, reply_to_id).await?,
-            None => None,
-        };
 
         Ok(Message {
             id,
@@ -781,7 +787,7 @@ impl ChatService {
         // caller's* cleared_before_id — clearing only ever hides history
         // from the clearer's own fetches, never the other member's.
         const FROM: &str = "from messages m
-             left join messages r on r.id = m.reply_to_id
+             left join messages r on r.id = m.reply_to_id and r.chat_id = m.chat_id
              join chat_members cm on cm.chat_id = m.chat_id and cm.user_id = $2";
         let rows: Vec<MessageRow> = match before {
             Some(before) => {
@@ -846,7 +852,7 @@ impl ChatService {
         let rows: Vec<MessageRow> = sqlx::query_as(&format!(
             "select {MESSAGE_COLUMNS}
              from messages m
-             left join messages r on r.id = m.reply_to_id
+             left join messages r on r.id = m.reply_to_id and r.chat_id = m.chat_id
              where m.chat_id = $1 and m.pinned_at_ms is not null and m.deleted_at_ms is null
              order by m.pinned_at_ms asc",
         ))
@@ -1206,4 +1212,26 @@ fn is_unique_violation(err: &sqlx::Error) -> bool {
         err.as_database_error().and_then(|db_err| db_err.code()),
         Some(code) if code == "23505"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_preview_shortens_long_plaintext() {
+        let long = "a".repeat(REPLY_PREVIEW_MAX_CHARS + 10);
+        let out = truncate_preview(&long);
+        assert_eq!(out.chars().count(), REPLY_PREVIEW_MAX_CHARS + 1);
+        assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn truncate_preview_keeps_secret_ciphertext_whole() {
+        // A truncated `sc1.` body can't be decrypted by the client, so a
+        // secret chat's reply quote must carry the full ciphertext.
+        let body = format!("sc1.AAAAAAAAAAAAAAAA.{}", "QUJD".repeat(100));
+        assert!(secret::is_valid_secret_body(&body));
+        assert_eq!(truncate_preview(&body), body);
+    }
 }

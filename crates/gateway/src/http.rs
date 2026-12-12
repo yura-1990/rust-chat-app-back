@@ -1123,8 +1123,9 @@ pub async fn list_chats(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     }
 }
 
-/// Secret chats are only removed via `DELETE /secret/chats/{id}` and carry no
-/// pins, so the other per-chat mutation endpoints refuse them with 403.
+/// Secret chats are only removed via `DELETE /secret/chats/{id}`, so the
+/// clear/archive/leave endpoints refuse them with 403. Pins are allowed: a
+/// pinned secret message is still only ciphertext to the server.
 pub(crate) async fn reject_if_secret(state: &AppState, chat_id: i64) -> Option<Response> {
     match state.chat.chat_kind(chat_id).await {
         Ok(Some(kind)) if kind == "secret" => Some(StatusCode::FORBIDDEN.into_response()),
@@ -1172,9 +1173,6 @@ pub async fn pin_message(
         Ok(true) => {}
         Ok(false) => return StatusCode::FORBIDDEN.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
-    if let Some(resp) = reject_if_secret(&state, chat_id).await {
-        return resp;
     }
     match state.chat.pin_message(chat_id, message_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),

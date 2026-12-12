@@ -47,8 +47,9 @@ The user's words for success: "see and use it all in the chat app",
 
 ## Non-goals (v1)
 
-- Media, voice, stickers/GIFs, forwarding, replies-with-quote, edits, or
-  link previews inside secret chats. v1 is text only; delete-message works.
+- Media, voice, stickers/GIFs, forwarding, or link previews inside secret
+  chats. v1 is text only; reply, edit, pin and delete-message work (see
+  "Replies" and "Message actions").
 - Self-destruct timers, screenshot blocking, device-to-device key
   verification (safety numbers/emoji fingerprint).
 - Group secret chats. Secret chats are always exactly two people.
@@ -222,8 +223,15 @@ same pattern as `get_or_create_direct_chat`).
 - History: existing message-history endpoint works unchanged (bodies are
   ciphertext).
 - **Send path rules for `kind = 'secret'`** in `handle_send_message`:
-  text only (reject media, forward, reply-to); body must match
-  `sc1.<b64>.<b64>` and be ≤ 16 KiB; edits rejected; delete allowed.
+  text only (reject media, forward, media group; `reply_to_id` allowed);
+  body must match `sc1.<b64>.<b64>` and be ≤ 16 KiB. Edits allowed only
+  when the new body is also a valid `sc1.` payload (else `400`); delete
+  (author-only) and pin/unpin allowed; clear, archive and leave stay
+  `403`.
+- A `reply_to_id` must name a message in the same chat (all chat kinds):
+  a foreign or unknown id is dropped at insert, and the history/pinned
+  reply joins are scoped by `chat_id`. Reply previews of `sc1.` bodies
+  are never truncated (a cut ciphertext would be undecryptable).
 - **Lifecycle** *(builder-check call)*: at most one secret chat per
   pair, enforced by a `secret_pairs (user_low, user_high, chat_id)`
   table with a primary key on the pair. "Delete secret chat" deletes it
@@ -276,6 +284,28 @@ same pattern as `get_or_create_direct_chat`).
 - Password prompts: a single password field (not the 4-digit PIN boxes —
   this password is free-form), Telegram-style animated dialog matching
   the existing `LockSetupDialog` look.
+
+### Replies
+
+Secret chats use the normal reply mechanism (`SendMessage.reply_to_id`,
+server-built `reply_preview`). The preview's `text` is the original
+message's own `sc1.` ciphertext, so the server still sees no plaintext;
+the client decrypts it with the chat key and AAD
+`"<chatId>:<preview.author_id>"`, in the same `Promise.all` batch as the
+message bodies. Undecryptable preview → "Unable to decrypt"; deleted
+original → the usual deleted-quote style. Decrypted quote text lives
+only in memory, like message bodies.
+
+### Message actions
+
+Every confirmed bubble (own and partner's) has the main chat's message
+menu: Reply and Pin/Unpin for any message; Edit and Delete for own
+messages only (delete is author-only server-side, same as the main
+chat). Edit re-encrypts the new text with the chat key and AAD
+`"<chatId>:<authorId>"`; `messageEdited` for a secret chat is routed to
+the vault, which decrypts and replaces the text (and any reply quote or
+pinned bar showing that message). The pinned bar uses the existing pin
+endpoints; pinned bodies are decrypted client-side.
 
 ## What's left to the builder
 
