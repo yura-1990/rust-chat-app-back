@@ -61,10 +61,12 @@ pub struct Message {
 
 const REPLY_PREVIEW_MAX_CHARS: usize = 160;
 
-fn truncate_preview(text: &str) -> String {
+fn truncate_preview(text: &str, is_secret_chat: bool) -> String {
     // A secret chat's body is `sc1.` ciphertext (size-capped by
     // MAX_SECRET_BODY); cutting it would make the quote undecryptable.
-    if text.chars().count() <= REPLY_PREVIEW_MAX_CHARS || secret::is_valid_secret_body(text) {
+    // Only secret chats are exempt: a normal chat can't dodge the cap by
+    // sending an `sc1.`-shaped body.
+    if text.chars().count() <= REPLY_PREVIEW_MAX_CHARS || (is_secret_chat && secret::is_valid_secret_body(text)) {
         return text.to_string();
     }
     let truncated: String = text.chars().take(REPLY_PREVIEW_MAX_CHARS).collect();
@@ -361,6 +363,10 @@ impl ChatService {
             .fetch_optional(&self.pool)
             .await?;
         Ok(row.map(|(kind,)| kind))
+    }
+
+    async fn is_secret_chat(&self, chat_id: i64) -> Result<bool, ChatError> {
+        Ok(self.chat_kind(chat_id).await?.as_deref() == Some("secret"))
     }
 
     /// Owner-only — promotes an existing member to `'admin'` (can post in a
@@ -679,10 +685,11 @@ impl ChatService {
         .bind(chat_id)
         .fetch_optional(&self.pool)
         .await?;
+        let is_secret = self.is_secret_chat(chat_id).await?;
         Ok(row.map(|(author_id, text, media_kind, deleted_at_ms)| ReplyPreviewRef {
             message_id,
             author_id,
-            text: truncate_preview(&text),
+            text: truncate_preview(&text, is_secret),
             media_kind,
             deleted: deleted_at_ms.is_some(),
         }))
@@ -816,13 +823,14 @@ impl ChatService {
                 .await?
             }
         };
-        Ok(rows.into_iter().map(row_to_message).collect())
+        let is_secret = self.is_secret_chat(chat_id).await?;
+        Ok(rows.into_iter().map(|row| row_to_message(row, is_secret)).collect())
     }
 
     /// Pins (or re-pins) a message — chat-wide, visible to every member,
     /// not gated per-caller the way clearing/archiving are. `pinned_at_ms`
-    /// also drives cycling order in `pinned_messages` (oldest pin first,
-    /// same as Telegram's pinned-message bar). Not membership-gated itself;
+    /// also drives cycling order in `pinned_messages` (newest pin first,
+    /// the order the pinned-message bar cycles through). Not membership-gated itself;
     /// callers must `is_member`-gate this the same way `group_members` does.
     pub async fn pin_message(&self, chat_id: i64, message_id: i64) -> Result<(), ChatError> {
         sqlx::query(
@@ -901,16 +909,17 @@ impl ChatService {
         .bind(user_id)
         .fetch_all(&self.pool)
         .await?;
+        let is_secret = self.is_secret_chat(chat_id).await?;
         let shared = shared
             .into_iter()
-            .map(row_to_message)
+            .map(|row| row_to_message(row, is_secret))
             .map(|m| (m.id, m.pinned_at_ms.unwrap_or(0), m))
             .collect();
         let personal = personal
             .into_iter()
             .map(|p| {
                 let at = p.personal_pinned_at_ms;
-                let m = row_to_message(p.message);
+                let m = row_to_message(p.message, is_secret);
                 (m.id, at, m)
             })
             .collect();
@@ -1228,7 +1237,7 @@ fn merge_pins<T>(shared: Vec<(i64, i64, T)>, personal: Vec<(i64, i64, T)>) -> Ve
     all.into_iter().map(|(_, _, t, personal)| (t, personal)).collect()
 }
 
-fn row_to_message(row: MessageRow) -> Message {
+fn row_to_message(row: MessageRow, is_secret_chat: bool) -> Message {
     let media = row.media_id.map(|media_id| MediaRef {
         media_id,
         kind: row.media_kind.unwrap_or_default(),
@@ -1240,7 +1249,7 @@ fn row_to_message(row: MessageRow) -> Message {
     let reply_preview = row.reply_to_id.zip(row.reply_author_id).map(|(message_id, author_id)| ReplyPreviewRef {
         message_id,
         author_id,
-        text: truncate_preview(&row.reply_text.unwrap_or_default()),
+        text: truncate_preview(&row.reply_text.unwrap_or_default(), is_secret_chat),
         media_kind: row.reply_media_kind,
         deleted: row.reply_deleted_at_ms.is_some(),
     });
@@ -1299,9 +1308,17 @@ mod tests {
     #[test]
     fn truncate_preview_shortens_long_plaintext() {
         let long = "a".repeat(REPLY_PREVIEW_MAX_CHARS + 10);
-        let out = truncate_preview(&long);
+        let out = truncate_preview(&long, false);
         assert_eq!(out.chars().count(), REPLY_PREVIEW_MAX_CHARS + 1);
         assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn truncate_preview_truncates_secret_shaped_body_in_normal_chat() {
+        let body = format!("sc1.AAAAAAAAAAAAAAAA.{}", "QUJD".repeat(100));
+        assert!(secret::is_valid_secret_body(&body));
+        let out = truncate_preview(&body, false);
+        assert_eq!(out.chars().count(), REPLY_PREVIEW_MAX_CHARS + 1);
     }
 
     #[test]
@@ -1326,6 +1343,6 @@ mod tests {
         // secret chat's reply quote must carry the full ciphertext.
         let body = format!("sc1.AAAAAAAAAAAAAAAA.{}", "QUJD".repeat(100));
         assert!(secret::is_valid_secret_body(&body));
-        assert_eq!(truncate_preview(&body), body);
+        assert_eq!(truncate_preview(&body, true), body);
     }
 }
