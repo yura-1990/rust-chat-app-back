@@ -241,7 +241,29 @@ async fn subscribe_to_memberships(state: &Arc<AppState>, user_id: i64, tx: mpsc:
         Err(err) => tracing::warn!(?err, %control_subject, "failed to subscribe to new-chat notifications"),
     }
 
+    // Envelopes meant for this user's sessions only (see `publish_to_user`),
+    // forwarded verbatim like a chat subject's.
+    let user_subject = user_events_subject(user_id);
+    match state.nats.subscribe(user_subject.clone()).await {
+        Ok(mut subscriber) => {
+            let tx = tx.clone();
+            let handle = tokio::spawn(async move {
+                while let Some(message) = subscriber.next().await {
+                    if tx.send(message.payload.to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            subs.handles.lock().await.push(handle);
+        }
+        Err(err) => tracing::warn!(?err, %user_subject, "failed to subscribe to user events"),
+    }
+
     subs
+}
+
+fn user_events_subject(user_id: i64) -> String {
+    format!("user.{user_id}.events")
 }
 
 /// Subscribes to a single chat's NATS subject and forwards every message
@@ -458,18 +480,19 @@ async fn handle_edit_message(state: &AppState, user_id: i64, edit_message: EditM
         }
     }
 
-    match state.chat.chat_kind(chat_id).await {
+    let is_secret = match state.chat.chat_kind(chat_id).await {
         Ok(Some(kind)) if kind == "secret" => {
             if let Some(msg) = secret_edit_violation(&edit_message.text) {
                 return Err(error_envelope(400, msg));
             }
+            true
         }
-        Ok(_) => {}
+        Ok(_) => false,
         Err(err) => {
             tracing::error!(?err, "chat kind check failed");
             return Err(error_envelope(500, "database error"));
         }
-    }
+    };
 
     let edited = state
         .chat
@@ -493,7 +516,23 @@ async fn handle_edit_message(state: &AppState, user_id: i64, edit_message: EditM
             edited_at_ms,
         })),
     };
-    publish_to_chat(state, chat_id, &envelope).await.map_err(|err| {
+    // A secret message its author hid from the partner: the new ciphertext
+    // goes to the author's own sessions only, never to `chat.<id>`. Edits
+    // are author-only, so the editor is the author.
+    let hidden_from_partner = if is_secret {
+        state.chat.is_partner_hidden(id).await.map_err(|err| {
+            tracing::error!(?err, "hidden check failed");
+            error_envelope(500, "database error")
+        })?
+    } else {
+        false
+    };
+    let published = if hidden_from_partner {
+        publish_to_user(state, user_id, &envelope).await
+    } else {
+        publish_to_chat(state, chat_id, &envelope).await
+    };
+    published.map_err(|err| {
         tracing::error!(?err, "failed to publish edit to nats");
         error_envelope(502, "edit saved but could not be delivered")
     })
@@ -562,6 +601,11 @@ async fn relay_to_chat(state: &AppState, user_id: i64, chat_id: i64, envelope: E
         tracing::error!(?err, "failed to relay envelope to nats");
         error_envelope(502, "could not deliver")
     })
+}
+
+/// To every open session of one user only (other members never see it).
+pub(crate) async fn publish_to_user(state: &AppState, user_id: i64, envelope: &Envelope) -> Result<(), async_nats::PublishError> {
+    state.nats.publish(user_events_subject(user_id), encode(envelope).into()).await
 }
 
 pub(crate) async fn publish_to_chat(state: &AppState, chat_id: i64, envelope: &Envelope) -> Result<(), async_nats::PublishError> {

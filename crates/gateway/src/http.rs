@@ -750,6 +750,11 @@ pub struct ReplyPreviewView {
     pub text: String,
     pub media_kind: Option<String>,
     pub deleted: bool,
+    /// Secret chats: the quoted message is hidden from the caller by its
+    /// author; `text` is empty.
+    pub hidden: bool,
+    /// Secret chats: the caller collapsed the quoted message.
+    pub self_hidden: bool,
 }
 
 #[derive(Serialize)]
@@ -776,6 +781,10 @@ pub struct MessageView {
     pub pinned: bool,
     /// Pinned list only: a personal pin, visible to the caller alone.
     pub personal: bool,
+    /// Secret chats, author only: hidden from the partner.
+    pub hidden_from_partner: bool,
+    /// Secret chats: the caller collapsed this message ("Hide for me").
+    pub self_hidden: bool,
 }
 
 // Shared by `list_messages` and `list_pinned_messages` — same shape either
@@ -804,6 +813,8 @@ fn message_view(state: &AppState, chat_id: i64, m: chat_service::Message) -> Mes
             text: r.text,
             media_kind: r.media_kind,
             deleted: r.deleted,
+            hidden: r.hidden,
+            self_hidden: r.self_hidden,
         }),
         forwarded_from: m.forwarded_from.map(|f| ForwardedFromView {
             user_id: f.user_id.to_string(),
@@ -814,6 +825,8 @@ fn message_view(state: &AppState, chat_id: i64, m: chat_service::Message) -> Mes
         kind: m.kind,
         pinned: m.pinned_at_ms.is_some(),
         personal: false,
+        hidden_from_partner: m.hidden_from_partner,
+        self_hidden: m.self_hidden,
     }
 }
 

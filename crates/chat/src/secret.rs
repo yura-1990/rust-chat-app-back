@@ -30,7 +30,25 @@ pub fn is_valid_secret_body(body: &str) -> bool {
     iv.len() == IV_B64_LEN && is_b64(iv) && is_b64(ct)
 }
 
-use crate::{now_ms, ChatError, ChatService};
+use crate::{now_ms, ChatError, ChatService, ReplyPreviewRef};
+
+/// `media_kind` of a reply preview whose quoted message is hidden from the
+/// viewer by its author. Lets the WS `ReplyPreview` (no `hidden` field)
+/// carry the redaction without a proto change.
+pub const HIDDEN_REPLY_KIND: &str = "hidden";
+
+/// A reply quote with the quoted message's content withheld.
+pub(crate) fn hidden_reply(message_id: i64, author_id: i64, deleted: bool) -> ReplyPreviewRef {
+    ReplyPreviewRef {
+        message_id,
+        author_id,
+        text: String::new(),
+        media_kind: Some(HIDDEN_REPLY_KIND.to_string()),
+        deleted,
+        hidden: true,
+        self_hidden: false,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SecretKeyBundle {
@@ -200,7 +218,8 @@ impl ChatService {
                     u.active_avatar_media_id as partner_avatar_media_id,
                     (select count(*) from messages um where um.chat_id = c.id and um.author_id <> $1 and um.deleted_at_ms is null
                      and um.id > greatest(coalesce(me.last_read_message_id, 0), coalesce(me.cleared_before_id, 0))
-                     and not exists (select 1 from hidden_messages hm where hm.user_id = $1 and hm.message_id = um.id)) as unread_count,
+                     and not exists (select 1 from hidden_messages hm where hm.user_id = $1 and hm.message_id = um.id)
+                     and not exists (select 1 from secret_partner_hidden ph where ph.message_id = um.id)) as unread_count,
                     lm.body as last_body, lm.author_id as last_author_id, lm.created_at_ms as last_created_at_ms
              from chats c
              join chat_members me on me.chat_id = c.id and me.user_id = $1 and me.left_at_ms is null
@@ -210,6 +229,7 @@ impl ChatService {
                  select body, author_id, created_at_ms from messages m
                  where m.chat_id = c.id and m.deleted_at_ms is null and m.id > coalesce(me.cleared_before_id, 0)
                    and not exists (select 1 from hidden_messages hm where hm.user_id = $1 and hm.message_id = m.id)
+                   and not exists (select 1 from secret_partner_hidden ph where ph.message_id = m.id and m.author_id <> $1)
                  order by m.id desc limit 1
              ) lm on true
              where c.kind = 'secret'
@@ -266,6 +286,89 @@ impl ChatService {
     }
 }
 
+/// Reversible per-message visibility in secret chats. Callers must check
+/// membership and that the chat is secret.
+impl ChatService {
+    /// The author of `message_id` if it is in `chat_id` and `viewer` may see
+    /// it (it isn't hidden from them by its author). `None` otherwise, so a
+    /// partner can't probe for messages hidden from them.
+    pub async fn secret_visible_message_author(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        viewer: i64,
+    ) -> Result<Option<i64>, ChatError> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "select m.author_id from messages m
+             where m.id = $1 and m.chat_id = $2
+               and not exists (select 1 from secret_partner_hidden ph where ph.message_id = m.id and m.author_id <> $3)",
+        )
+        .bind(message_id)
+        .bind(chat_id)
+        .bind(viewer)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.0))
+    }
+
+    /// Hides (`true`) or shows (`false`) a message from the partner.
+    /// Idempotent; returns whether the state changed. Callers must check
+    /// that the caller is the author.
+    pub async fn set_partner_hidden(&self, chat_id: i64, message_id: i64, hidden: bool) -> Result<bool, ChatError> {
+        let res = if hidden {
+            sqlx::query(
+                "insert into secret_partner_hidden (message_id, chat_id, hidden_at_ms) values ($1, $2, $3)
+                 on conflict (message_id) do nothing",
+            )
+            .bind(message_id)
+            .bind(chat_id)
+            .bind(now_ms())
+            .execute(&self.pool)
+            .await?
+        } else {
+            sqlx::query("delete from secret_partner_hidden where message_id = $1 and chat_id = $2")
+                .bind(message_id)
+                .bind(chat_id)
+                .execute(&self.pool)
+                .await?
+        };
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn is_partner_hidden(&self, message_id: i64) -> Result<bool, ChatError> {
+        let row: Option<(i32,)> = sqlx::query_as("select 1 from secret_partner_hidden where message_id = $1")
+            .bind(message_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.is_some())
+    }
+
+    /// Collapses (`true`) or expands (`false`) a message in `user_id`'s own
+    /// view. Idempotent; returns whether the state changed.
+    pub async fn set_self_hidden(&self, user_id: i64, chat_id: i64, message_id: i64, hidden: bool) -> Result<bool, ChatError> {
+        let res = if hidden {
+            sqlx::query(
+                "insert into secret_self_hidden (user_id, chat_id, message_id, hidden_at_ms) values ($1, $2, $3, $4)
+                 on conflict (user_id, message_id) do nothing",
+            )
+            .bind(user_id)
+            .bind(chat_id)
+            .bind(message_id)
+            .bind(now_ms())
+            .execute(&self.pool)
+            .await?
+        } else {
+            sqlx::query("delete from secret_self_hidden where user_id = $1 and chat_id = $2 and message_id = $3")
+                .bind(user_id)
+                .bind(chat_id)
+                .bind(message_id)
+                .execute(&self.pool)
+                .await?
+        };
+        Ok(res.rows_affected() > 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +405,13 @@ mod tests {
     fn rejects_oversize() {
         let body = format!("sc1.AAAAAAAAAAAAAAAA.{}", "A".repeat(MAX_SECRET_BODY));
         assert!(!is_valid_secret_body(&body));
+    }
+    #[test]
+    fn hidden_reply_withholds_content() {
+        let r = hidden_reply(5, 7, false);
+        assert!(r.hidden && r.text.is_empty());
+        assert_eq!(r.media_kind.as_deref(), Some(HIDDEN_REPLY_KIND));
+        assert_eq!((r.message_id, r.author_id), (5, 7));
     }
     #[test]
     fn pair_is_order_independent() {

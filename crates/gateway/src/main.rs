@@ -9,7 +9,7 @@ mod ws;
 use std::sync::Arc;
 
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 use chat_auth::AuthService;
 use chat_common::snowflake::SnowflakeGenerator;
@@ -64,6 +64,14 @@ async fn main() -> anyhow::Result<()> {
         .route("/secret/chats", get(secret::list_chats).post(secret::create_chat))
         .route("/secret/chats/{chat_id}", delete(secret::delete_chat))
         .route("/secret/chats/{chat_id}/key", get(secret::get_chat_key))
+        .route(
+            "/secret/chats/{chat_id}/messages/{message_id}/hidden-from-partner",
+            put(secret::hide_from_partner).delete(secret::show_to_partner),
+        )
+        .route(
+            "/secret/chats/{chat_id}/messages/{message_id}/hidden-for-me",
+            put(secret::hide_for_me).delete(secret::show_for_me),
+        )
         .route("/security/lock/setup", post(http::setup_lock))
         .route("/security/lock/verify", post(http::verify_lock))
         .route("/security/lock/disable", post(http::disable_lock))

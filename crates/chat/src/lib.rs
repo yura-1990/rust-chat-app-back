@@ -25,6 +25,13 @@ pub struct ReplyPreviewRef {
     pub text: String,
     pub media_kind: Option<String>,
     pub deleted: bool,
+    /// Secret chats: the quoted message is hidden from this viewer by its
+    /// author. `text` is then empty and `media_kind` is
+    /// `secret::HIDDEN_REPLY_KIND`, so no path carries its ciphertext.
+    pub hidden: bool,
+    /// Secret chats: the viewer collapsed the quoted message ("Hide for
+    /// me"); the client shows it as hidden without decrypting it.
+    pub self_hidden: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +64,11 @@ pub struct Message {
     /// Chat-wide (not per-member, unlike `cleared_before_id`) — pinning is
     /// a shared action every member sees, the same way Telegram's is.
     pub pinned_at_ms: Option<i64>,
+    /// Secret chats, author's view: hidden from the partner. The partner's
+    /// reads never return such a message at all.
+    pub hidden_from_partner: bool,
+    /// Secret chats: the viewer collapsed this message ("Hide for me").
+    pub self_hidden: bool,
 }
 
 const REPLY_PREVIEW_MAX_CHARS: usize = 160;
@@ -680,20 +692,32 @@ impl ChatService {
     /// forged `reply_to_id` can't leak a preview of a message from a chat
     /// the caller isn't even in.
     pub async fn reply_preview(&self, chat_id: i64, message_id: i64) -> Result<Option<ReplyPreviewRef>, ChatError> {
-        let row: Option<(i64, String, Option<String>, Option<i64>)> = sqlx::query_as(
-            "select author_id, body, media_kind, deleted_at_ms from messages where id = $1 and chat_id = $2",
+        let row: Option<(i64, String, Option<String>, Option<i64>, bool)> = sqlx::query_as(
+            "select m.author_id, m.body, m.media_kind, m.deleted_at_ms,
+                    exists(select 1 from secret_partner_hidden ph where ph.message_id = m.id)
+             from messages m where m.id = $1 and m.chat_id = $2",
         )
         .bind(message_id)
         .bind(chat_id)
         .fetch_optional(&self.pool)
         .await?;
         let is_secret = self.is_secret_chat(chat_id).await?;
-        Ok(row.map(|(author_id, text, media_kind, deleted_at_ms)| ReplyPreviewRef {
-            message_id,
-            author_id,
-            text: truncate_preview(&text, is_secret),
-            media_kind,
-            deleted: deleted_at_ms.is_some(),
+        // This preview is broadcast to every member, so a quote of a message
+        // its author hid from the partner is redacted for everyone; the
+        // author's own history read still resolves it in full.
+        Ok(row.map(|(author_id, text, media_kind, deleted_at_ms, partner_hidden)| {
+            if partner_hidden {
+                return secret::hidden_reply(message_id, author_id, deleted_at_ms.is_some());
+            }
+            ReplyPreviewRef {
+                message_id,
+                author_id,
+                text: truncate_preview(&text, is_secret),
+                media_kind,
+                deleted: deleted_at_ms.is_some(),
+                hidden: false,
+                self_hidden: false,
+            }
         }))
     }
 
@@ -760,6 +784,8 @@ impl ChatService {
             deleted_at_ms: None,
             kind: kind.to_string(),
             pinned_at_ms: None,
+            hidden_from_partner: false,
+            self_hidden: false,
         })
     }
 
@@ -804,6 +830,7 @@ impl ChatService {
                     "select {MESSAGE_COLUMNS} {FROM}
                      where m.chat_id = $1 and m.id > coalesce(cm.cleared_before_id, 0) and m.id < $3
                        and not exists (select 1 from hidden_messages hm where hm.user_id = $2 and hm.message_id = m.id)
+                       and {NOT_PARTNER_HIDDEN}
                      order by m.id desc limit $4",
                 ))
                 .bind(chat_id)
@@ -818,6 +845,7 @@ impl ChatService {
                     "select {MESSAGE_COLUMNS} {FROM}
                      where m.chat_id = $1 and m.id > coalesce(cm.cleared_before_id, 0)
                        and not exists (select 1 from hidden_messages hm where hm.user_id = $2 and hm.message_id = m.id)
+                       and {NOT_PARTNER_HIDDEN}
                      order by m.id desc limit $3",
                 ))
                 .bind(chat_id)
@@ -898,7 +926,8 @@ impl ChatService {
              from messages m
              left join messages r on r.id = m.reply_to_id and r.chat_id = m.chat_id
              where m.chat_id = $1 and m.pinned_at_ms is not null and m.deleted_at_ms is null
-               and not exists (select 1 from hidden_messages hm where hm.user_id = $2 and hm.message_id = m.id)",
+               and not exists (select 1 from hidden_messages hm where hm.user_id = $2 and hm.message_id = m.id)
+               and {NOT_PARTNER_HIDDEN}",
         ))
         .bind(chat_id)
         .bind(user_id)
@@ -910,7 +939,8 @@ impl ChatService {
              join messages m on m.id = pp.message_id and m.chat_id = pp.chat_id
              left join messages r on r.id = m.reply_to_id and r.chat_id = m.chat_id
              where pp.user_id = $2 and pp.chat_id = $1 and m.deleted_at_ms is null
-               and not exists (select 1 from hidden_messages hm where hm.user_id = $2 and hm.message_id = m.id)",
+               and not exists (select 1 from hidden_messages hm where hm.user_id = $2 and hm.message_id = m.id)
+               and {NOT_PARTNER_HIDDEN}",
         ))
         .bind(chat_id)
         .bind(user_id)
@@ -1238,7 +1268,18 @@ const MESSAGE_COLUMNS: &str = "m.id, m.chat_id, m.author_id, m.body, m.created_a
      m.reply_to_id, m.forwarded_from_user_id, m.forwarded_from_username,
      m.edited_at_ms, m.deleted_at_ms, m.kind, m.pinned_at_ms,
      r.author_id as reply_author_id, r.body as reply_text, r.media_kind as reply_media_kind,
-     r.deleted_at_ms as reply_deleted_at_ms";
+     r.deleted_at_ms as reply_deleted_at_ms,
+     exists(select 1 from secret_partner_hidden ph where ph.message_id = m.id) as hidden_from_partner,
+     exists(select 1 from secret_self_hidden sh where sh.user_id = $2 and sh.message_id = m.id) as self_hidden,
+     (r.author_id <> $2 and exists(select 1 from secret_partner_hidden rph where rph.message_id = r.id)) is true
+         as reply_hidden,
+     exists(select 1 from secret_self_hidden rsh where rsh.user_id = $2 and rsh.message_id = r.id) as reply_self_hidden";
+
+/// Every `MESSAGE_COLUMNS` query binds the viewer as `$2`; this drops what
+/// the message's author hid from them (secret chats). The author still
+/// sees it, flagged `hidden_from_partner`.
+const NOT_PARTNER_HIDDEN: &str =
+    "not exists (select 1 from secret_partner_hidden xph where xph.message_id = m.id and m.author_id <> $2)";
 
 #[derive(sqlx::FromRow)]
 struct MessageRow {
@@ -1265,6 +1306,10 @@ struct MessageRow {
     reply_text: Option<String>,
     reply_media_kind: Option<String>,
     reply_deleted_at_ms: Option<i64>,
+    hidden_from_partner: bool,
+    self_hidden: bool,
+    reply_hidden: bool,
+    reply_self_hidden: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -1306,12 +1351,21 @@ fn row_to_message(row: MessageRow, is_secret_chat: bool) -> Message {
         size: row.media_size.unwrap_or(0),
         duration_ms: row.media_duration_ms,
     });
-    let reply_preview = row.reply_to_id.zip(row.reply_author_id).map(|(message_id, author_id)| ReplyPreviewRef {
-        message_id,
-        author_id,
-        text: truncate_preview(&row.reply_text.unwrap_or_default(), is_secret_chat),
-        media_kind: row.reply_media_kind,
-        deleted: row.reply_deleted_at_ms.is_some(),
+    let reply_hidden = row.reply_hidden;
+    let reply_self_hidden = row.reply_self_hidden;
+    let reply_preview = row.reply_to_id.zip(row.reply_author_id).map(|(message_id, author_id)| {
+        if reply_hidden {
+            return secret::hidden_reply(message_id, author_id, row.reply_deleted_at_ms.is_some());
+        }
+        ReplyPreviewRef {
+            message_id,
+            author_id,
+            text: truncate_preview(&row.reply_text.unwrap_or_default(), is_secret_chat),
+            media_kind: row.reply_media_kind,
+            deleted: row.reply_deleted_at_ms.is_some(),
+            hidden: false,
+            self_hidden: reply_self_hidden,
+        }
     });
     let forwarded_from = row
         .forwarded_from_user_id
@@ -1332,6 +1386,8 @@ fn row_to_message(row: MessageRow, is_secret_chat: bool) -> Message {
         deleted_at_ms: row.deleted_at_ms,
         kind: row.kind,
         pinned_at_ms: row.pinned_at_ms,
+        hidden_from_partner: row.hidden_from_partner,
+        self_hidden: row.self_hidden,
     }
 }
 

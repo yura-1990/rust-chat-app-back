@@ -10,7 +10,7 @@ use chat_proto::chat::v1::envelope::Payload;
 use chat_proto::chat::v1::{Envelope, MessageCreated, Op};
 
 use crate::http::{auth_error_response, bearer_user, notify_new_chat};
-use crate::ws::publish_to_chat;
+use crate::ws::{publish_to_chat, publish_to_user};
 use crate::state::AppState;
 
 const MIN_KDF_ITERATIONS: i32 = 600_000;
@@ -248,4 +248,139 @@ pub async fn delete_chat(State(state): State<Arc<AppState>>, headers: HeaderMap,
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(err) => internal(err),
     }
+}
+
+/// Realtime control events for per-message visibility. They ride the
+/// `secret_chat_deleted` trick: a `MessageCreated` with `id: 0`, this
+/// `kind`, and the affected message id (decimal) in `text`.
+const KIND_PARTNER_HIDDEN: &str = "secret_msg_hidden";
+const KIND_PARTNER_SHOWN: &str = "secret_msg_shown";
+const KIND_SELF_HIDDEN: &str = "secret_msg_self_hidden";
+const KIND_SELF_SHOWN: &str = "secret_msg_self_shown";
+
+fn visibility_event(chat_id: i64, actor: i64, message_id: i64, kind: &str) -> Envelope {
+    Envelope {
+        op: Op::MessageCreated as i32,
+        seq: 0,
+        payload: Some(Payload::MessageCreated(MessageCreated {
+            id: 0,
+            chat_id: chat_id as u64,
+            author_id: actor as u64,
+            text: message_id.to_string(),
+            kind: kind.to_string(),
+            ..Default::default()
+        })),
+    }
+}
+
+/// Shared checks for the visibility routes. Returns `(caller, author)`:
+/// 401 no/bad token, 403 not a member, 400 not a secret chat, 404 the
+/// message isn't in this chat or is hidden from the caller.
+async fn visibility_target(
+    state: &AppState,
+    headers: &HeaderMap,
+    chat_id: i64,
+    message_id: i64,
+) -> Result<(i64, i64), Response> {
+    let me = bearer_user(headers, &state.auth).map_err(|status| status.into_response())?;
+    match state.chat.is_member(chat_id, me).await {
+        Ok(true) => {}
+        Ok(false) => return Err(StatusCode::FORBIDDEN.into_response()),
+        Err(err) => return Err(internal(err)),
+    }
+    match state.chat.chat_kind(chat_id).await {
+        Ok(Some(kind)) if kind == "secret" => {}
+        Ok(_) => return Err((StatusCode::BAD_REQUEST, "not a secret chat").into_response()),
+        Err(err) => return Err(internal(err)),
+    }
+    match state.chat.secret_visible_message_author(chat_id, message_id, me).await {
+        Ok(Some(author)) => Ok((me, author)),
+        Ok(None) => Err(StatusCode::NOT_FOUND.into_response()),
+        Err(err) => Err(internal(err)),
+    }
+}
+
+async fn set_partner_hidden(state: &AppState, headers: &HeaderMap, chat_id: i64, message_id: i64, hidden: bool) -> Response {
+    let (me, author) = match visibility_target(state, headers, chat_id, message_id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if author != me {
+        return (StatusCode::FORBIDDEN, "only the author can hide a message from the partner").into_response();
+    }
+    match state.chat.set_partner_hidden(chat_id, message_id, hidden).await {
+        Ok(changed) => {
+            if changed {
+                // Both members: the partner drops / refetches it, the
+                // author's other sessions update the badge. Only the id is
+                // sent, never content.
+                let kind = if hidden { KIND_PARTNER_HIDDEN } else { KIND_PARTNER_SHOWN };
+                let envelope = visibility_event(chat_id, me, message_id, kind);
+                if let Err(err) = publish_to_chat(state, chat_id, &envelope).await {
+                    tracing::warn!(?err, chat_id, kind, "failed to publish visibility event");
+                }
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(err) => internal(err),
+    }
+}
+
+async fn set_self_hidden(state: &AppState, headers: &HeaderMap, chat_id: i64, message_id: i64, hidden: bool) -> Response {
+    let (me, _author) = match visibility_target(state, headers, chat_id, message_id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match state.chat.set_self_hidden(me, chat_id, message_id, hidden).await {
+        Ok(changed) => {
+            if changed {
+                // The caller's other sessions only; the partner is never told.
+                let kind = if hidden { KIND_SELF_HIDDEN } else { KIND_SELF_SHOWN };
+                let envelope = visibility_event(chat_id, me, message_id, kind);
+                if let Err(err) = publish_to_user(state, me, &envelope).await {
+                    tracing::warn!(?err, chat_id, kind, "failed to publish visibility event");
+                }
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(err) => internal(err),
+    }
+}
+
+/// `PUT /secret/chats/{chat_id}/messages/{message_id}/hidden-from-partner`:
+/// the author hides their message from the partner. Idempotent, 204.
+pub async fn hide_from_partner(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((chat_id, message_id)): Path<(i64, i64)>,
+) -> Response {
+    set_partner_hidden(&state, &headers, chat_id, message_id, true).await
+}
+
+/// `DELETE .../hidden-from-partner`: shows it to the partner again. 204.
+pub async fn show_to_partner(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((chat_id, message_id)): Path<(i64, i64)>,
+) -> Response {
+    set_partner_hidden(&state, &headers, chat_id, message_id, false).await
+}
+
+/// `PUT /secret/chats/{chat_id}/messages/{message_id}/hidden-for-me`: any
+/// member collapses any message they can see, in their own view. 204.
+pub async fn hide_for_me(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((chat_id, message_id)): Path<(i64, i64)>,
+) -> Response {
+    set_self_hidden(&state, &headers, chat_id, message_id, true).await
+}
+
+/// `DELETE .../hidden-for-me`: expands it again. 204.
+pub async fn show_for_me(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((chat_id, message_id)): Path<(i64, i64)>,
+) -> Response {
+    set_self_hidden(&state, &headers, chat_id, message_id, false).await
 }
