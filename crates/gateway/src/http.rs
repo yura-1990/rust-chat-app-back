@@ -774,6 +774,8 @@ pub struct MessageView {
     pub deleted: bool,
     pub kind: String,
     pub pinned: bool,
+    /// Pinned list only: a personal pin, visible to the caller alone.
+    pub personal: bool,
 }
 
 // Shared by `list_messages` and `list_pinned_messages` — same shape either
@@ -811,6 +813,7 @@ fn message_view(state: &AppState, chat_id: i64, m: chat_service::Message) -> Mes
         deleted: m.deleted_at_ms.is_some(),
         kind: m.kind,
         pinned: m.pinned_at_ms.is_some(),
+        personal: false,
     }
 }
 
@@ -1155,15 +1158,34 @@ pub async fn clear_chat(State(state): State<Arc<AppState>>, headers: HeaderMap, 
     }
 }
 
-/// Pins a message chat-wide — every member sees it in `GET
-/// .../pinned`, not just the caller (unlike clearing/archiving, which are
-/// per-member). No realtime push yet (see README's Known Phase 1
+/// Optional body of `POST .../pin`. No body (older clients) means a shared
+/// pin, same as before personal pins existed.
+#[derive(Deserialize)]
+pub struct PinBody {
+    #[serde(default = "default_true")]
+    pub for_both: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// `true` = the shared, chat-wide pin; `false` = a personal pin.
+fn pin_for_both(body: Option<&PinBody>) -> bool {
+    body.is_none_or(|b| b.for_both)
+}
+
+/// Pins a message. Shared (`for_both`, the default): chat-wide — every
+/// member sees it in `GET .../pinned` (unlike clearing/archiving, which
+/// are per-member). No realtime push yet (see README's Known Phase 1
 /// simplifications): other members pick up the change next time they open
-/// or refetch the chat.
+/// or refetch the chat. Personal (`for_both: false`): only the caller ever
+/// sees it, and nobody else is told.
 pub async fn pin_message(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path((chat_id, message_id)): Path<(i64, i64)>,
+    body: Option<Json<PinBody>>,
 ) -> Response {
     let user_id = match bearer_user(&headers, &state.auth) {
         Ok(id) => id,
@@ -1174,12 +1196,19 @@ pub async fn pin_message(
         Ok(false) => return StatusCode::FORBIDDEN.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
-    match state.chat.pin_message(chat_id, message_id).await {
+    let result = if pin_for_both(body.as_deref()) {
+        state.chat.pin_message(chat_id, message_id).await
+    } else {
+        state.chat.pin_message_personal(user_id, chat_id, message_id).await
+    };
+    match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
+/// Removes the shared pin (for everyone) and the caller's personal pin,
+/// whichever exist.
 pub async fn unpin_message(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1194,14 +1223,19 @@ pub async fn unpin_message(
         Ok(false) => return StatusCode::FORBIDDEN.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
-    match state.chat.unpin_message(chat_id, message_id).await {
+    let result = match state.chat.unpin_message(chat_id, message_id).await {
+        Ok(()) => state.chat.unpin_message_personal(user_id, chat_id, message_id).await,
+        Err(err) => Err(err),
+    };
+    match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
-/// Every currently pinned message in the chat, oldest pin first — what the
-/// frontend's pinned-message bar cycles through on repeated clicks.
+/// The chat's shared pins plus the caller's personal ones (`personal:
+/// true`), newest pin first — what the frontend's pinned-message bar
+/// cycles through on repeated clicks.
 pub async fn list_pinned_messages(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1216,11 +1250,14 @@ pub async fn list_pinned_messages(
         Ok(false) => return StatusCode::FORBIDDEN.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
-    match state.chat.pinned_messages(chat_id).await {
+    match state.chat.pinned_messages(chat_id, user_id).await {
         Ok(messages) => Json(
             messages
                 .into_iter()
-                .map(|m| message_view(&state, chat_id, m))
+                .map(|(m, personal)| MessageView {
+                    personal,
+                    ..message_view(&state, chat_id, m)
+                })
                 .collect::<Vec<_>>(),
         )
         .into_response(),
@@ -1511,4 +1548,24 @@ fn bearer_claims(headers: &HeaderMap, auth: &chat_auth::AuthService) -> Result<c
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let token = header.strip_prefix("Bearer ").ok_or(StatusCode::UNAUTHORIZED)?;
     auth.verify_token(token).map_err(|_| StatusCode::UNAUTHORIZED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_defaults_to_shared() {
+        assert!(pin_for_both(None));
+        let body: PinBody = serde_json::from_str("{}").unwrap();
+        assert!(pin_for_both(Some(&body)));
+    }
+
+    #[test]
+    fn pin_for_both_false_is_personal() {
+        let body: PinBody = serde_json::from_str(r#"{"for_both":false}"#).unwrap();
+        assert!(!pin_for_both(Some(&body)));
+        let body: PinBody = serde_json::from_str(r#"{"for_both":true}"#).unwrap();
+        assert!(pin_for_both(Some(&body)));
+    }
 }

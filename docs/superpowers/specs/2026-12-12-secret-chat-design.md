@@ -305,7 +305,14 @@ chat). Edit re-encrypts the new text with the chat key and AAD
 `"<chatId>:<authorId>"`; `messageEdited` for a secret chat is routed to
 the vault, which decrypts and replaces the text (and any reply quote or
 pinned bar showing that message). The pinned bar uses the existing pin
-endpoints; pinned bodies are decrypted client-side.
+endpoints; pinned bodies are decrypted client-side. Pinning opens a
+"Pin message?" dialog with "Also pin for <partner>" (checked by
+default, as in normal direct chats): checked = the shared pin
+(`messages.pinned_at_ms`), unchecked = a personal pin
+(`personal_pins`, migration 0015) only the pinner sees and the partner
+is never told about. `GET /chats/{id}/pinned` returns shared + the
+caller's personal pins (`personal: true`), newest first; unpin removes
+both.
 
 ## What's left to the builder
 

@@ -846,20 +846,75 @@ impl ChatService {
         Ok(())
     }
 
-    /// Every currently pinned message in the chat, oldest pin first — the
-    /// order the pinned-message bar cycles through on repeated clicks.
-    pub async fn pinned_messages(&self, chat_id: i64) -> Result<Vec<Message>, ChatError> {
-        let rows: Vec<MessageRow> = sqlx::query_as(&format!(
+    /// A pin only `user_id` sees (Telegram's "pin for me"): never touches
+    /// `messages.pinned_at_ms`, so the other members are not affected or
+    /// notified. Scoped to `chat_id` and live messages only; re-pinning
+    /// refreshes the timestamp. Callers must `is_member`-gate this.
+    pub async fn pin_message_personal(&self, user_id: i64, chat_id: i64, message_id: i64) -> Result<(), ChatError> {
+        sqlx::query(
+            "insert into personal_pins (user_id, chat_id, message_id, pinned_at_ms)
+             select $1, chat_id, id, $4 from messages
+             where id = $3 and chat_id = $2 and deleted_at_ms is null
+             on conflict (user_id, message_id) do update set pinned_at_ms = excluded.pinned_at_ms",
+        )
+        .bind(user_id)
+        .bind(chat_id)
+        .bind(message_id)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn unpin_message_personal(&self, user_id: i64, chat_id: i64, message_id: i64) -> Result<(), ChatError> {
+        sqlx::query("delete from personal_pins where user_id = $1 and chat_id = $2 and message_id = $3")
+            .bind(user_id)
+            .bind(chat_id)
+            .bind(message_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The chat's shared pins plus `user_id`'s own personal pins, newest pin
+    /// first — the order the pinned-message bar cycles through. Each entry's
+    /// bool is `true` for a personal pin; a message pinned both ways shows
+    /// once, as the shared pin.
+    pub async fn pinned_messages(&self, chat_id: i64, user_id: i64) -> Result<Vec<(Message, bool)>, ChatError> {
+        let shared: Vec<MessageRow> = sqlx::query_as(&format!(
             "select {MESSAGE_COLUMNS}
              from messages m
              left join messages r on r.id = m.reply_to_id and r.chat_id = m.chat_id
-             where m.chat_id = $1 and m.pinned_at_ms is not null and m.deleted_at_ms is null
-             order by m.pinned_at_ms asc",
+             where m.chat_id = $1 and m.pinned_at_ms is not null and m.deleted_at_ms is null",
         ))
         .bind(chat_id)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.into_iter().map(row_to_message).collect())
+        let personal: Vec<PersonalPinRow> = sqlx::query_as(&format!(
+            "select {MESSAGE_COLUMNS}, pp.pinned_at_ms as personal_pinned_at_ms
+             from personal_pins pp
+             join messages m on m.id = pp.message_id and m.chat_id = pp.chat_id
+             left join messages r on r.id = m.reply_to_id and r.chat_id = m.chat_id
+             where pp.user_id = $2 and pp.chat_id = $1 and m.deleted_at_ms is null",
+        ))
+        .bind(chat_id)
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let shared = shared
+            .into_iter()
+            .map(row_to_message)
+            .map(|m| (m.id, m.pinned_at_ms.unwrap_or(0), m))
+            .collect();
+        let personal = personal
+            .into_iter()
+            .map(|p| {
+                let at = p.personal_pinned_at_ms;
+                let m = row_to_message(p.message);
+                (m.id, at, m)
+            })
+            .collect();
+        Ok(merge_pins(shared, personal))
     }
 
     /// Hides every message currently in the chat from this caller's future
@@ -1150,6 +1205,29 @@ struct MessageRow {
     reply_deleted_at_ms: Option<i64>,
 }
 
+#[derive(sqlx::FromRow)]
+struct PersonalPinRow {
+    #[sqlx(flatten)]
+    message: MessageRow,
+    personal_pinned_at_ms: i64,
+}
+
+/// Merges shared and personal pins, each `(message_id, pinned_at_ms,
+/// item)`, into one newest-first list flagged `true` for personal pins. A
+/// message pinned both ways appears once, as the shared pin.
+fn merge_pins<T>(shared: Vec<(i64, i64, T)>, personal: Vec<(i64, i64, T)>) -> Vec<(T, bool)> {
+    let shared_ids: std::collections::HashSet<i64> = shared.iter().map(|(id, _, _)| *id).collect();
+    let mut all: Vec<(i64, i64, T, bool)> = shared.into_iter().map(|(id, at, t)| (id, at, t, false)).collect();
+    all.extend(
+        personal
+            .into_iter()
+            .filter(|(id, _, _)| !shared_ids.contains(id))
+            .map(|(id, at, t)| (id, at, t, true)),
+    );
+    all.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
+    all.into_iter().map(|(_, _, t, personal)| (t, personal)).collect()
+}
+
 fn row_to_message(row: MessageRow) -> Message {
     let media = row.media_id.map(|media_id| MediaRef {
         media_id,
@@ -1224,6 +1302,22 @@ mod tests {
         let out = truncate_preview(&long);
         assert_eq!(out.chars().count(), REPLY_PREVIEW_MAX_CHARS + 1);
         assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn merge_pins_is_newest_first_flags_personal_and_dedupes() {
+        // (message_id, pinned_at_ms, item)
+        let shared = vec![(1, 100, "s1"), (2, 300, "s2")];
+        let personal = vec![(3, 200, "p3"), (2, 400, "p2-dup")];
+        let merged = merge_pins(shared, personal);
+        assert_eq!(merged, vec![("s2", false), ("p3", true), ("s1", false)]);
+    }
+
+    #[test]
+    fn merge_pins_handles_empty_inputs() {
+        let none: Vec<(i64, i64, &str)> = Vec::new();
+        assert!(merge_pins(none.clone(), none.clone()).is_empty());
+        assert_eq!(merge_pins(none, vec![(5, 1, "p")]), vec![("p", true)]);
     }
 
     #[test]
