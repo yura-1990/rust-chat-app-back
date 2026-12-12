@@ -106,6 +106,164 @@ impl ChatService {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct SecretChatSummary {
+    pub chat_id: i64,
+    pub partner_id: i64,
+    pub partner_username: String,
+    pub partner_avatar_media_id: Option<i64>,
+    pub unread_count: i64,
+    pub last_body: Option<String>,
+    pub last_author_id: Option<i64>,
+    pub last_created_at_ms: Option<i64>,
+}
+
+impl ChatService {
+    async fn find_secret_chat(&self, low: i64, high: i64) -> Result<Option<i64>, ChatError> {
+        let row: Option<(i64,)> =
+            sqlx::query_as("select chat_id from secret_pairs where user_low = $1 and user_high = $2")
+                .bind(low)
+                .bind(high)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|r| r.0))
+    }
+
+    /// Returns `(chat_id, created)`; one secret chat per user pair.
+    pub async fn get_or_create_secret_chat(
+        &self,
+        me: i64,
+        partner: i64,
+        my_wrap: &str,
+        partner_wrap: &str,
+    ) -> Result<(i64, bool), ChatError> {
+        let (low, high) = secret_pair(me, partner);
+        if let Some(id) = self.find_secret_chat(low, high).await? {
+            return Ok((id, false));
+        }
+        let chat_id = self.ids.next_id();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("insert into chats (id, kind) values ($1, 'secret')")
+            .bind(chat_id)
+            .execute(&mut *tx)
+            .await?;
+        for uid in [me, partner] {
+            sqlx::query("insert into chat_members (chat_id, user_id) values ($1, $2)")
+                .bind(chat_id)
+                .bind(uid)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let res = sqlx::query(
+            "insert into secret_pairs (user_low, user_high, chat_id) values ($1, $2, $3) \
+             on conflict (user_low, user_high) do nothing",
+        )
+        .bind(low)
+        .bind(high)
+        .bind(chat_id)
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() == 0 {
+            // Lost a race; dropping tx rolls back our chat rows.
+            drop(tx);
+            return match self.find_secret_chat(low, high).await? {
+                Some(id) => Ok((id, false)),
+                None => Err(ChatError::Database(sqlx::Error::RowNotFound)),
+            };
+        }
+        for (uid, wrap) in [(me, my_wrap), (partner, partner_wrap)] {
+            sqlx::query("insert into secret_chat_keys (chat_id, user_id, wrapped_key) values ($1, $2, $3)")
+                .bind(chat_id)
+                .bind(uid)
+                .bind(wrap)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok((chat_id, true))
+    }
+
+    pub async fn list_secret_chats(&self, user_id: i64) -> Result<Vec<SecretChatSummary>, ChatError> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            chat_id: i64,
+            partner_id: i64,
+            partner_username: String,
+            partner_avatar_media_id: Option<i64>,
+            unread_count: i64,
+            last_body: Option<String>,
+            last_author_id: Option<i64>,
+            last_created_at_ms: Option<i64>,
+        }
+        let rows: Vec<Row> = sqlx::query_as(
+            "select c.id as chat_id, u.id as partner_id, u.username as partner_username,
+                    u.active_avatar_media_id as partner_avatar_media_id,
+                    (select count(*) from messages um where um.chat_id = c.id and um.author_id <> $1 and um.deleted_at_ms is null
+                     and um.id > greatest(coalesce(me.last_read_message_id, 0), coalesce(me.cleared_before_id, 0))) as unread_count,
+                    lm.body as last_body, lm.author_id as last_author_id, lm.created_at_ms as last_created_at_ms
+             from chats c
+             join chat_members me on me.chat_id = c.id and me.user_id = $1 and me.left_at_ms is null
+             join chat_members other on other.chat_id = c.id and other.user_id <> $1
+             join users u on u.id = other.user_id
+             left join lateral (
+                 select body, author_id, created_at_ms from messages m
+                 where m.chat_id = c.id and m.deleted_at_ms is null and m.id > coalesce(me.cleared_before_id, 0)
+                 order by m.id desc limit 1
+             ) lm on true
+             where c.kind = 'secret'
+             order by coalesce(lm.created_at_ms, 0) desc, c.id desc",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| SecretChatSummary {
+                chat_id: r.chat_id,
+                partner_id: r.partner_id,
+                partner_username: r.partner_username,
+                partner_avatar_media_id: r.partner_avatar_media_id,
+                unread_count: r.unread_count,
+                last_body: r.last_body,
+                last_author_id: r.last_author_id,
+                last_created_at_ms: r.last_created_at_ms,
+            })
+            .collect())
+    }
+
+    pub async fn secret_chat_key(&self, chat_id: i64, user_id: i64) -> Result<Option<String>, ChatError> {
+        let row: Option<(String,)> =
+            sqlx::query_as("select wrapped_key from secret_chat_keys where chat_id = $1 and user_id = $2")
+                .bind(chat_id)
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|r| r.0))
+    }
+
+    /// Deletes the secret chat for both sides (FKs cascade); returns the former member ids.
+    pub async fn delete_secret_chat(&self, chat_id: i64, user_id: i64) -> Result<Option<Vec<i64>>, ChatError> {
+        let mut tx = self.pool.begin().await?;
+        let members: Vec<(i64,)> = sqlx::query_as(
+            "select cm.user_id from chat_members cm join chats c on c.id = cm.chat_id
+             where cm.chat_id = $1 and c.kind = 'secret'",
+        )
+        .bind(chat_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let ids: Vec<i64> = members.into_iter().map(|r| r.0).collect();
+        if !ids.contains(&user_id) {
+            return Ok(None);
+        }
+        sqlx::query("delete from chats where id = $1 and kind = 'secret'")
+            .bind(chat_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(ids))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

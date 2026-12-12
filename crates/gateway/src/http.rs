@@ -56,7 +56,7 @@ pub async fn login(State(state): State<Arc<AppState>>, Json(body): Json<Credenti
     }
 }
 
-async fn notify_new_chat(state: &Arc<AppState>, chat_id: i64, member_ids: &[i64]) {
+pub(crate) async fn notify_new_chat(state: &Arc<AppState>, chat_id: i64, member_ids: &[i64]) {
     for member_id in member_ids {
         let subject = format!("user.{member_id}.new_chat");
         if let Err(err) = state.nats.publish(subject.clone(), chat_id.to_string().into()).await {
