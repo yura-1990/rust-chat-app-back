@@ -219,7 +219,7 @@ impl ChatService {
                     (select count(*) from messages um where um.chat_id = c.id and um.author_id <> $1 and um.deleted_at_ms is null
                      and um.id > greatest(coalesce(me.last_read_message_id, 0), coalesce(me.cleared_before_id, 0))
                      and not exists (select 1 from hidden_messages hm where hm.user_id = $1 and hm.message_id = um.id)
-                     and not exists (select 1 from secret_partner_hidden ph where ph.message_id = um.id)) as unread_count,
+                     and not exists (select 1 from secret_partner_hidden ph where ph.message_id = um.id and ph.hidden_by <> $1)) as unread_count,
                     lm.body as last_body, lm.author_id as last_author_id, lm.created_at_ms as last_created_at_ms
              from chats c
              join chat_members me on me.chat_id = c.id and me.user_id = $1 and me.left_at_ms is null
@@ -229,7 +229,7 @@ impl ChatService {
                  select body, author_id, created_at_ms from messages m
                  where m.chat_id = c.id and m.deleted_at_ms is null and m.id > coalesce(me.cleared_before_id, 0)
                    and not exists (select 1 from hidden_messages hm where hm.user_id = $1 and hm.message_id = m.id)
-                   and not exists (select 1 from secret_partner_hidden ph where ph.message_id = m.id and m.author_id <> $1)
+                   and not exists (select 1 from secret_partner_hidden ph where ph.message_id = m.id and ph.hidden_by <> $1)
                  order by m.id desc limit 1
              ) lm on true
              where c.kind = 'secret'
@@ -290,8 +290,8 @@ impl ChatService {
 /// membership and that the chat is secret.
 impl ChatService {
     /// The author of `message_id` if it is in `chat_id` and `viewer` may see
-    /// it (it isn't hidden from them by its author). `None` otherwise, so a
-    /// partner can't probe for messages hidden from them.
+    /// it (the other member hasn't withheld it from them). `None` otherwise,
+    /// so a member can't probe for messages withheld from them.
     pub async fn secret_visible_message_author(
         &self,
         chat_id: i64,
@@ -301,7 +301,7 @@ impl ChatService {
         let row: Option<(i64,)> = sqlx::query_as(
             "select m.author_id from messages m
              where m.id = $1 and m.chat_id = $2
-               and not exists (select 1 from secret_partner_hidden ph where ph.message_id = m.id and m.author_id <> $3)",
+               and not exists (select 1 from secret_partner_hidden ph where ph.message_id = m.id and ph.hidden_by <> $3)",
         )
         .bind(message_id)
         .bind(chat_id)
@@ -311,35 +311,57 @@ impl ChatService {
         Ok(row.map(|r| r.0))
     }
 
-    /// Hides (`true`) or shows (`false`) a message from the partner.
-    /// Idempotent; returns whether the state changed. Callers must check
-    /// that the caller is the author.
-    pub async fn set_partner_hidden(&self, chat_id: i64, message_id: i64, hidden: bool) -> Result<bool, ChatError> {
+    /// `hider` withholds (`true`) a message from the other member, or shows
+    /// it to them again (`false`). Any member may do this to any message
+    /// they can see. Idempotent; returns whether the state changed. Callers
+    /// must check membership and visibility (`secret_visible_message_author`):
+    /// a message withheld from `hider` has no row they can add or remove.
+    pub async fn set_partner_hidden(
+        &self,
+        hider: i64,
+        chat_id: i64,
+        message_id: i64,
+        hidden: bool,
+    ) -> Result<bool, ChatError> {
         let res = if hidden {
             sqlx::query(
-                "insert into secret_partner_hidden (message_id, chat_id, hidden_at_ms) values ($1, $2, $3)
+                "insert into secret_partner_hidden (message_id, chat_id, hidden_by, hidden_at_ms) values ($1, $2, $3, $4)
                  on conflict (message_id) do nothing",
             )
             .bind(message_id)
             .bind(chat_id)
+            .bind(hider)
             .bind(now_ms())
             .execute(&self.pool)
             .await?
         } else {
-            sqlx::query("delete from secret_partner_hidden where message_id = $1 and chat_id = $2")
+            sqlx::query("delete from secret_partner_hidden where message_id = $1 and chat_id = $2 and hidden_by = $3")
                 .bind(message_id)
                 .bind(chat_id)
+                .bind(hider)
                 .execute(&self.pool)
                 .await?
         };
         Ok(res.rows_affected() > 0)
     }
 
-    pub async fn is_partner_hidden(&self, message_id: i64) -> Result<bool, ChatError> {
-        let row: Option<(i32,)> = sqlx::query_as("select 1 from secret_partner_hidden where message_id = $1")
+    /// Who withheld this message from the other member, if anyone.
+    pub async fn partner_hidden_by(&self, message_id: i64) -> Result<Option<i64>, ChatError> {
+        let row: Option<(i64,)> = sqlx::query_as("select hidden_by from secret_partner_hidden where message_id = $1")
             .bind(message_id)
             .fetch_optional(&self.pool)
             .await?;
+        Ok(row.map(|r| r.0))
+    }
+
+    /// The other member withheld this message from `user_id`.
+    pub async fn is_withheld_from(&self, message_id: i64, user_id: i64) -> Result<bool, ChatError> {
+        let row: Option<(i32,)> =
+            sqlx::query_as("select 1 from secret_partner_hidden where message_id = $1 and hidden_by <> $2")
+                .bind(message_id)
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await?;
         Ok(row.is_some())
     }
 

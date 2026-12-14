@@ -516,19 +516,20 @@ async fn handle_edit_message(state: &AppState, user_id: i64, edit_message: EditM
             edited_at_ms,
         })),
     };
-    // A secret message its author hid from the partner: the new ciphertext
-    // goes to the author's own sessions only, never to `chat.<id>`. Edits
-    // are author-only, so the editor is the author.
-    let hidden_from_partner = if is_secret {
-        state.chat.is_partner_hidden(id).await.map_err(|err| {
+    // A secret message withheld from one member: the new ciphertext goes to
+    // the hider's own sessions only, never to `chat.<id>`. (`edit_message`
+    // already refused it if it is withheld from the editor, so the hider is
+    // the editor.)
+    let hidden_by = if is_secret {
+        state.chat.partner_hidden_by(id).await.map_err(|err| {
             tracing::error!(?err, "hidden check failed");
             error_envelope(500, "database error")
         })?
     } else {
-        false
+        None
     };
-    let published = if hidden_from_partner {
-        publish_to_user(state, user_id, &envelope).await
+    let published = if let Some(hider) = hidden_by {
+        publish_to_user(state, hider, &envelope).await
     } else {
         publish_to_chat(state, chat_id, &envelope).await
     };

@@ -1209,6 +1209,13 @@ pub async fn pin_message(
         Ok(false) => return StatusCode::FORBIDDEN.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+    // Secret chats: a message the other member withheld from the caller
+    // doesn't exist for them.
+    match state.chat.is_withheld_from(message_id, user_id).await {
+        Ok(false) => {}
+        Ok(true) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
     let result = if pin_for_both(body.as_deref()) {
         state.chat.pin_message(chat_id, message_id).await
     } else {

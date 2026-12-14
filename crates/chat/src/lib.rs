@@ -1097,6 +1097,7 @@ impl ChatService {
         let row: Option<(i64,)> = sqlx::query_as(
             "update messages set body = $1, edited_at_ms = $2
              where id = $3 and chat_id = $4 and author_id = $5 and deleted_at_ms is null
+               and not exists (select 1 from secret_partner_hidden ph where ph.message_id = messages.id and ph.hidden_by <> $5)
              returning id",
         )
         .bind(&text)
@@ -1135,11 +1136,13 @@ impl ChatService {
         );
         let existing: Option<ExistingRow> = sqlx::query_as(
             "select author_id, media_id, media_kind, media_mime, media_name, media_size, media_duration_ms
-             from messages
-             where id = $1 and chat_id = $2 and deleted_at_ms is null",
+             from messages m
+             where id = $1 and chat_id = $2 and deleted_at_ms is null
+               and not exists (select 1 from secret_partner_hidden ph where ph.message_id = m.id and ph.hidden_by <> $3)",
         )
         .bind(message_id)
         .bind(chat_id)
+        .bind(caller_id)
         .fetch_optional(&self.pool)
         .await?;
 
@@ -1269,17 +1272,16 @@ const MESSAGE_COLUMNS: &str = "m.id, m.chat_id, m.author_id, m.body, m.created_a
      m.edited_at_ms, m.deleted_at_ms, m.kind, m.pinned_at_ms,
      r.author_id as reply_author_id, r.body as reply_text, r.media_kind as reply_media_kind,
      r.deleted_at_ms as reply_deleted_at_ms,
-     exists(select 1 from secret_partner_hidden ph where ph.message_id = m.id) as hidden_from_partner,
+     exists(select 1 from secret_partner_hidden ph where ph.message_id = m.id and ph.hidden_by = $2) as hidden_from_partner,
      exists(select 1 from secret_self_hidden sh where sh.user_id = $2 and sh.message_id = m.id) as self_hidden,
-     (r.author_id <> $2 and exists(select 1 from secret_partner_hidden rph where rph.message_id = r.id)) is true
-         as reply_hidden,
+     exists(select 1 from secret_partner_hidden rph where rph.message_id = r.id and rph.hidden_by <> $2) as reply_hidden,
      exists(select 1 from secret_self_hidden rsh where rsh.user_id = $2 and rsh.message_id = r.id) as reply_self_hidden";
 
 /// Every `MESSAGE_COLUMNS` query binds the viewer as `$2`; this drops what
-/// the message's author hid from them (secret chats). The author still
-/// sees it, flagged `hidden_from_partner`.
+/// the other member withheld from them (secret chats). Whoever withheld it
+/// still sees it, flagged `hidden_from_partner`.
 const NOT_PARTNER_HIDDEN: &str =
-    "not exists (select 1 from secret_partner_hidden xph where xph.message_id = m.id and m.author_id <> $2)";
+    "not exists (select 1 from secret_partner_hidden xph where xph.message_id = m.id and xph.hidden_by <> $2)";
 
 #[derive(sqlx::FromRow)]
 struct MessageRow {

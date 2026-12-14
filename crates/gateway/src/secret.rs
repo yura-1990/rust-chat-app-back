@@ -301,19 +301,17 @@ async fn visibility_target(
 }
 
 async fn set_partner_hidden(state: &AppState, headers: &HeaderMap, chat_id: i64, message_id: i64, hidden: bool) -> Response {
-    let (me, author) = match visibility_target(state, headers, chat_id, message_id).await {
+    // Any member, any message they can see (like delete in a 1:1 chat).
+    let (me, _author) = match visibility_target(state, headers, chat_id, message_id).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if author != me {
-        return (StatusCode::FORBIDDEN, "only the author can hide a message from the partner").into_response();
-    }
-    match state.chat.set_partner_hidden(chat_id, message_id, hidden).await {
+    match state.chat.set_partner_hidden(me, chat_id, message_id, hidden).await {
         Ok(changed) => {
             if changed {
-                // Both members: the partner drops / refetches it, the
-                // author's other sessions update the badge. Only the id is
-                // sent, never content.
+                // Both members: the other member drops / refetches it, the
+                // hider's other sessions update their state. Only the id is
+                // sent, never content; `author_id` carries the hider.
                 let kind = if hidden { KIND_PARTNER_HIDDEN } else { KIND_PARTNER_SHOWN };
                 let envelope = visibility_event(chat_id, me, message_id, kind);
                 if let Err(err) = publish_to_chat(state, chat_id, &envelope).await {
@@ -348,7 +346,8 @@ async fn set_self_hidden(state: &AppState, headers: &HeaderMap, chat_id: i64, me
 }
 
 /// `PUT /secret/chats/{chat_id}/messages/{message_id}/hidden-from-partner`:
-/// the author hides their message from the partner. Idempotent, 204.
+/// any member withholds a message they can see from the other member.
+/// Idempotent, 204.
 pub async fn hide_from_partner(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -357,7 +356,8 @@ pub async fn hide_from_partner(
     set_partner_hidden(&state, &headers, chat_id, message_id, true).await
 }
 
-/// `DELETE .../hidden-from-partner`: shows it to the partner again. 204.
+/// `DELETE .../hidden-from-partner`: the hider shows it to the other
+/// member again. 204.
 pub async fn show_to_partner(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
