@@ -781,7 +781,8 @@ pub struct MessageView {
     pub pinned: bool,
     /// Pinned list only: a personal pin, visible to the caller alone.
     pub personal: bool,
-    /// Secret chats, author only: hidden from the partner.
+    /// Secret chats: the caller withheld this message from the other
+    /// member. (The other member never receives the message at all.)
     pub hidden_from_partner: bool,
     /// Secret chats: the caller collapsed this message ("Hide for me").
     pub self_hidden: bool,
@@ -1139,6 +1140,16 @@ pub async fn list_chats(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     }
 }
 
+/// Secret chats: a message the other member withheld from the caller
+/// doesn't exist for them, so acting on it answers 404 like an unknown id.
+async fn reject_if_withheld(state: &AppState, message_id: i64, user_id: i64) -> Option<Response> {
+    match state.chat.is_withheld_from(message_id, user_id).await {
+        Ok(false) => None,
+        Ok(true) => Some(StatusCode::NOT_FOUND.into_response()),
+        Err(_) => Some(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    }
+}
+
 /// Secret chats are only removed via `DELETE /secret/chats/{id}`, so the
 /// clear/archive/leave endpoints refuse them with 403. Pins are allowed: a
 /// pinned secret message is still only ciphertext to the server.
@@ -1209,20 +1220,18 @@ pub async fn pin_message(
         Ok(false) => return StatusCode::FORBIDDEN.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
-    // Secret chats: a message the other member withheld from the caller
-    // doesn't exist for them.
-    match state.chat.is_withheld_from(message_id, user_id).await {
-        Ok(false) => {}
-        Ok(true) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    if let Some(resp) = reject_if_withheld(&state, message_id, user_id).await {
+        return resp;
     }
     let result = if pin_for_both(body.as_deref()) {
         state.chat.pin_message(chat_id, message_id).await
     } else {
         state.chat.pin_message_personal(user_id, chat_id, message_id).await
     };
+    // Unknown, deleted and withheld ids all answer 404 alike.
     match result {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -1242,6 +1251,10 @@ pub async fn unpin_message(
         Ok(true) => {}
         Ok(false) => return StatusCode::FORBIDDEN.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+    // The other member can't touch the hider's pin on a withheld message.
+    if let Some(resp) = reject_if_withheld(&state, message_id, user_id).await {
+        return resp;
     }
     let result = match state.chat.unpin_message(chat_id, message_id).await {
         Ok(()) => state.chat.unpin_message_personal(user_id, chat_id, message_id).await,
@@ -1273,6 +1286,9 @@ pub async fn hide_message(
         Ok(Some(kind)) if chat_service::is_one_to_one_kind(&kind) => {}
         Ok(_) => return (StatusCode::BAD_REQUEST, "hide is only available in 1:1 chats").into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+    if let Some(resp) = reject_if_withheld(&state, message_id, user_id).await {
+        return resp;
     }
     match state.chat.hide_message(user_id, chat_id, message_id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),

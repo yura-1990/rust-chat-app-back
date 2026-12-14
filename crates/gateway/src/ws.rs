@@ -578,7 +578,19 @@ async fn handle_delete_message(state: &AppState, user_id: i64, delete_message: D
             deleted_at_ms: deleted.deleted_at_ms,
         })),
     };
-    publish_to_chat(state, chat_id, &envelope).await.map_err(|err| {
+    // A secret message withheld from one member: the other member is told
+    // nothing about it, so only the hider's sessions hear of the delete.
+    // (`delete_message` refused it if it is withheld from the caller, so
+    // the hider is the caller.)
+    let hidden_by = state.chat.partner_hidden_by(message_id).await.map_err(|err| {
+        tracing::error!(?err, "hidden check failed");
+        error_envelope(500, "database error")
+    })?;
+    let published = match hidden_by {
+        Some(hider) => publish_to_user(state, hider, &envelope).await,
+        None => publish_to_chat(state, chat_id, &envelope).await,
+    };
+    published.map_err(|err| {
         tracing::error!(?err, "failed to publish delete to nats");
         error_envelope(502, "delete saved but could not be delivered")
     })

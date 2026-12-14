@@ -690,21 +690,30 @@ impl ChatService {
     /// A single primary-key lookup resolving `reply_to_id` into the snapshot
     /// a client needs to render a reply quote. Scoped to `chat_id` too, so a
     /// forged `reply_to_id` can't leak a preview of a message from a chat
-    /// the caller isn't even in.
-    pub async fn reply_preview(&self, chat_id: i64, message_id: i64) -> Result<Option<ReplyPreviewRef>, ChatError> {
+    /// the caller isn't even in. A secret message withheld from `sender`
+    /// resolves to `None` too, exactly like an unknown id, so replying
+    /// can't confirm that it exists.
+    pub async fn reply_preview(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        sender: i64,
+    ) -> Result<Option<ReplyPreviewRef>, ChatError> {
         let row: Option<(i64, String, Option<String>, Option<i64>, bool)> = sqlx::query_as(
             "select m.author_id, m.body, m.media_kind, m.deleted_at_ms,
                     exists(select 1 from secret_partner_hidden ph where ph.message_id = m.id)
-             from messages m where m.id = $1 and m.chat_id = $2",
+             from messages m where m.id = $1 and m.chat_id = $2
+               and not exists (select 1 from secret_partner_hidden xph where xph.message_id = m.id and xph.hidden_by <> $3)",
         )
         .bind(message_id)
         .bind(chat_id)
+        .bind(sender)
         .fetch_optional(&self.pool)
         .await?;
         let is_secret = self.is_secret_chat(chat_id).await?;
         // This preview is broadcast to every member, so a quote of a message
-        // its author hid from the partner is redacted for everyone; the
-        // author's own history read still resolves it in full.
+        // one member withheld from the other is redacted for everyone; the
+        // hider's own history read still resolves it in full.
         Ok(row.map(|(author_id, text, media_kind, deleted_at_ms, partner_hidden)| {
             if partner_hidden {
                 return secret::hidden_reply(message_id, author_id, deleted_at_ms.is_some());
@@ -733,10 +742,11 @@ impl ChatService {
         kind: &str,
     ) -> Result<Message, ChatError> {
         // Resolved before the insert: a reply target must live in this same
-        // chat. A foreign (or nonexistent) `reply_to_id` is dropped rather
-        // than persisted, so no later read path can quote across chats.
+        // chat. A foreign (or nonexistent, or withheld from the sender)
+        // `reply_to_id` is dropped rather than persisted, so no later read
+        // path can quote across chats.
         let reply_preview = match reply_to_id {
-            Some(reply_to_id) => self.reply_preview(chat_id, reply_to_id).await?,
+            Some(reply_to_id) => self.reply_preview(chat_id, reply_to_id, author_id).await?,
             None => None,
         };
         let reply_to_id = reply_preview.as_ref().map(|r| r.message_id);
@@ -864,8 +874,9 @@ impl ChatService {
     /// also drives cycling order in `pinned_messages` (newest pin first,
     /// the order the pinned-message bar cycles through). Not membership-gated itself;
     /// callers must `is_member`-gate this the same way `group_members` does.
-    pub async fn pin_message(&self, chat_id: i64, message_id: i64) -> Result<(), ChatError> {
-        sqlx::query(
+    /// `false` if no live message `message_id` is in `chat_id`.
+    pub async fn pin_message(&self, chat_id: i64, message_id: i64) -> Result<bool, ChatError> {
+        let res = sqlx::query(
             "update messages set pinned_at_ms = $3
              where id = $1 and chat_id = $2 and deleted_at_ms is null",
         )
@@ -874,7 +885,7 @@ impl ChatService {
         .bind(now_ms())
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn unpin_message(&self, chat_id: i64, message_id: i64) -> Result<(), ChatError> {
@@ -890,8 +901,9 @@ impl ChatService {
     /// `messages.pinned_at_ms`, so the other members are not affected or
     /// notified. Scoped to `chat_id` and live messages only; re-pinning
     /// refreshes the timestamp. Callers must `is_member`-gate this.
-    pub async fn pin_message_personal(&self, user_id: i64, chat_id: i64, message_id: i64) -> Result<(), ChatError> {
-        sqlx::query(
+    /// `false` if no live message `message_id` is in `chat_id`.
+    pub async fn pin_message_personal(&self, user_id: i64, chat_id: i64, message_id: i64) -> Result<bool, ChatError> {
+        let res = sqlx::query(
             "insert into personal_pins (user_id, chat_id, message_id, pinned_at_ms)
              select $1, chat_id, id, $4 from messages
              where id = $3 and chat_id = $2 and deleted_at_ms is null
@@ -903,7 +915,7 @@ impl ChatService {
         .bind(now_ms())
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn unpin_message_personal(&self, user_id: i64, chat_id: i64, message_id: i64) -> Result<(), ChatError> {

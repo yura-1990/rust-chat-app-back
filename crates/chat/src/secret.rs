@@ -32,8 +32,8 @@ pub fn is_valid_secret_body(body: &str) -> bool {
 
 use crate::{now_ms, ChatError, ChatService, ReplyPreviewRef};
 
-/// `media_kind` of a reply preview whose quoted message is hidden from the
-/// viewer by its author. Lets the WS `ReplyPreview` (no `hidden` field)
+/// `media_kind` of a reply preview whose quoted message the other member
+/// withheld from the viewer. Lets the WS `ReplyPreview` (no `hidden` field)
 /// carry the redaction without a proto change.
 pub const HIDDEN_REPLY_KIND: &str = "hidden";
 
