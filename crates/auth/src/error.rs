@@ -18,7 +18,7 @@ pub enum AuthError {
     Database(#[from] sqlx::Error),
     #[error("internal error: {0}")]
     Internal(String),
-    #[error("passcode must be exactly 4 digits")]
+    #[error("passcode must be 4-32 characters, not only spaces, with no control characters")]
     InvalidPasscode,
     #[error("current passcode required")]
     PasscodeRequired,
@@ -30,6 +30,8 @@ pub enum AuthError {
     EmailTaken,
     #[error("recovery token is invalid or expired")]
     RecoveryTokenInvalid,
+    #[error("idle_minutes must be between 1 and 300")]
+    InvalidIdleMinutes,
     #[error("device session is no longer valid; log in again")]
     SessionInvalid,
 }

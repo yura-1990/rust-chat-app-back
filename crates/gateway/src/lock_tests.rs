@@ -634,3 +634,99 @@ async fn ws_closes_soon_after_idle_expiry() {
     set_session_until(&h.pool, user_id, Some(now_ms() - 1)).await;
     ws::expect_locked_close(&mut socket, std::time::Duration::from_secs(7)).await;
 }
+
+// --- Round 3: free-form passcodes, per-user auto-lock minutes ------------
+
+#[tokio::test]
+async fn free_form_passcode_set_verify_and_reset() {
+    let Some(h) = harness().await else { return };
+    let (username, _, token) = h.register().await;
+    let passcode = "correct horse 🐎 пароль";
+    let (status, body) = h.post("/security/lock/setup", &token, json!({ "passcode": passcode })).await;
+    assert_eq!((status, body), (StatusCode::OK, json!({ "ok": true })));
+
+    assert_eq!(h.post("/security/lock/lock", &token, json!({})).await.0, StatusCode::NO_CONTENT);
+    let (_, body) = h.post("/security/lock/verify", &token, json!({ "passcode": passcode })).await;
+    assert_eq!(body, json!({ "ok": true }));
+
+    // Change to another free-form passcode.
+    let (_, body) = h
+        .post("/security/lock/setup", &token, json!({ "passcode": "p@$$ w0rd!", "current_passcode": passcode }))
+        .await;
+    assert_eq!(body, json!({ "ok": true }));
+
+    for bad in ["abc", "    ", "12\n34", &"x".repeat(33)] {
+        let (status, _) = h
+            .post("/security/lock/setup", &token, json!({ "passcode": bad, "current_passcode": "p@$$ w0rd!" }))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}");
+        let (status, _) = h
+            .post(
+                "/security/lock/reset-with-password",
+                &token,
+                json!({ "username": username, "password": PASSWORD, "new_passcode": bad }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}");
+    }
+
+    assert_eq!(h.post("/security/lock/lock", &token, json!({})).await.0, StatusCode::NO_CONTENT);
+    let (_, body) = h
+        .post(
+            "/security/lock/reset-with-password",
+            &token,
+            json!({ "username": username, "password": PASSWORD, "new_passcode": "Ünïcødé" }),
+        )
+        .await;
+    assert_eq!(body, json!({ "ok": true }));
+    assert_eq!(h.post("/security/lock/lock", &token, json!({})).await.0, StatusCode::NO_CONTENT);
+    let (_, body) = h.post("/security/lock/verify", &token, json!({ "passcode": "Ünïcødé" })).await;
+    assert_eq!(body, json!({ "ok": true }));
+}
+
+async fn patch_settings(h: &Harness, token: &str, body: Value) -> StatusCode {
+    h.send(reqwest::Method::PATCH, "/security/lock/settings", Some(token), Some(body)).await.0
+}
+
+#[tokio::test]
+async fn idle_minutes_default_and_update() {
+    let Some(h) = harness().await else { return };
+    let (_, _, token) = h.register().await;
+    assert_eq!(h.get("/me", &token).await.1["lock_idle_minutes"], 1);
+
+    // Allowed with the lock off.
+    assert_eq!(patch_settings(&h, &token, json!({ "idle_minutes": 15 })).await, StatusCode::NO_CONTENT);
+    assert_eq!(h.get("/me", &token).await.1["lock_idle_minutes"], 15);
+    for bad in [0, 301, -5] {
+        assert_eq!(
+            patch_settings(&h, &token, json!({ "idle_minutes": bad })).await,
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
+    }
+    assert_eq!(patch_settings(&h, &token, json!({ "idle_minutes": 300 })).await, StatusCode::NO_CONTENT);
+    assert_eq!(patch_settings(&h, &token, json!({ "idle_minutes": 1 })).await, StatusCode::NO_CONTENT);
+    assert_eq!(h.get("/me", &token).await.1["lock_idle_minutes"], 1);
+}
+
+#[tokio::test]
+async fn idle_minutes_needs_unlocked_session() {
+    let Some(h) = harness().await else { return };
+    let (username, user_id, token) = h.register_locked_user().await;
+    assert_eq!(patch_settings(&h, &token, json!({ "idle_minutes": 5 })).await, StatusCode::NO_CONTENT);
+    assert_eq!(h.get("/me", &token).await.1["lock_idle_minutes"], 5);
+
+    assert_eq!(h.post("/security/lock/lock", &token, json!({})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(patch_settings(&h, &token, json!({ "idle_minutes": 60 })).await, StatusCode::LOCKED);
+    let legacy = legacy_token(user_id, &username);
+    assert_eq!(patch_settings(&h, &legacy, json!({ "idle_minutes": 60 })).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(h.get("/me", &token).await.1["lock_idle_minutes"], 5);
+}
+
+#[tokio::test]
+async fn idle_minutes_sid_less_token_is_401_even_with_lock_off() {
+    let Some(h) = harness().await else { return };
+    let (username, user_id, _) = h.register().await;
+    let legacy = legacy_token(user_id, &username);
+    assert_eq!(patch_settings(&h, &legacy, json!({ "idle_minutes": 5 })).await, StatusCode::UNAUTHORIZED);
+}

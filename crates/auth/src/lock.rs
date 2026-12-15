@@ -3,8 +3,22 @@ use crate::error::AuthError;
 pub const MAX_FAILED_ATTEMPTS: i32 = 3;
 pub const LOCKOUT_MS: i64 = 30_000;
 
+/// Allowed range for the per-user auto-lock time (`users.lock_idle_minutes`).
+pub const IDLE_MINUTES_RANGE: std::ops::RangeInclusive<i64> = 1..=300;
+
+pub const PASSCODE_MIN_CHARS: usize = 4;
+pub const PASSCODE_MAX_CHARS: usize = 32;
+
+/// Any printable characters (letters, digits, symbols, spaces), 4-32 of
+/// them counted as Unicode scalar values, not bytes. Rejects whitespace-only
+/// and any control character (newline, tab, NUL, DEL, ...). Old 4-digit PINs
+/// remain valid.
 pub fn validate_passcode(passcode: &str) -> Result<(), AuthError> {
-    if passcode.len() == 4 && passcode.bytes().all(|b| b.is_ascii_digit()) {
+    let chars = passcode.chars().count();
+    if (PASSCODE_MIN_CHARS..=PASSCODE_MAX_CHARS).contains(&chars)
+        && !passcode.chars().all(char::is_whitespace)
+        && !passcode.chars().any(char::is_control)
+    {
         Ok(())
     } else {
         Err(AuthError::InvalidPasscode)
@@ -81,13 +95,43 @@ mod tests {
     }
 
     #[test]
-    fn rejects_wrong_length() {
-        assert!(validate_passcode("123").is_err());
-        assert!(validate_passcode("12345").is_err());
+    fn accepts_any_printable_characters() {
+        assert!(validate_passcode("12ab").is_ok());
+        assert!(validate_passcode("12345").is_ok());
+        assert!(validate_passcode("correct horse").is_ok());
+        assert!(validate_passcode("p@$$w0rd!").is_ok());
+        assert!(validate_passcode("пароль").is_ok());
     }
 
     #[test]
-    fn rejects_non_digits() {
-        assert!(validate_passcode("12ab").is_err());
+    fn length_counts_characters_not_bytes() {
+        // 4 Cyrillic letters = 8 bytes, still 4 characters.
+        assert!(validate_passcode("абвг").is_ok());
+        assert!(validate_passcode("абв").is_err());
+        assert!(validate_passcode(&"я".repeat(32)).is_ok());
+        assert!(validate_passcode(&"я".repeat(33)).is_err());
+        assert!(validate_passcode("🔒🔒🔒🔒").is_ok());
+    }
+
+    #[test]
+    fn rejects_wrong_length() {
+        assert!(validate_passcode("").is_err());
+        assert!(validate_passcode("123").is_err());
+        assert!(validate_passcode(&"a".repeat(32)).is_ok());
+        assert!(validate_passcode(&"a".repeat(33)).is_err());
+    }
+
+    #[test]
+    fn rejects_whitespace_only() {
+        assert!(validate_passcode("    ").is_err());
+        assert!(validate_passcode("\u{3000}\u{3000}\u{3000}\u{3000}").is_err());
+    }
+
+    #[test]
+    fn rejects_control_characters() {
+        assert!(validate_passcode("12\n34").is_err());
+        assert!(validate_passcode("1234\t").is_err());
+        assert!(validate_passcode("12\u{0}34").is_err());
+        assert!(validate_passcode("12\u{7f}34").is_err());
     }
 }

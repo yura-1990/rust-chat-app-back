@@ -76,7 +76,9 @@ pub(crate) fn auth_error_response(err: AuthError) -> Response {
         AuthError::InvalidCredentials | AuthError::InvalidToken | AuthError::SessionInvalid => StatusCode::UNAUTHORIZED,
         AuthError::WeakPassword | AuthError::InvalidHandle | AuthError::BioTooLong => StatusCode::BAD_REQUEST,
         AuthError::InvalidPasscode | AuthError::PasscodeRequired | AuthError::LockNotEnabled => StatusCode::BAD_REQUEST,
-        AuthError::InvalidEmail | AuthError::RecoveryTokenInvalid => StatusCode::BAD_REQUEST,
+        AuthError::InvalidEmail | AuthError::RecoveryTokenInvalid | AuthError::InvalidIdleMinutes => {
+            StatusCode::BAD_REQUEST
+        }
         AuthError::EmailTaken => StatusCode::CONFLICT,
         AuthError::Database(_) | AuthError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -887,6 +889,9 @@ pub struct MeResponse {
     /// session isn't unlocked (including a pre-v2 token with no `sid`) —
     /// the client should show `/lock` (or, with no `sid`, log in again).
     pub session_locked: bool,
+    /// Auto-lock time in minutes (1..=300, default 1); the client uses it to
+    /// decide when to stop heartbeating and lock.
+    pub lock_idle_minutes: i32,
     pub email: Option<String>,
 }
 
@@ -913,6 +918,7 @@ pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                 avatar_url: user.active_avatar_media_id.map(|id| state.media.avatar_url(id)),
                 lock_enabled: security.as_ref().map(|s| s.lock_enabled).unwrap_or(false),
                 session_locked,
+                lock_idle_minutes: security.as_ref().map(|s| s.lock_idle_minutes).unwrap_or(1),
                 email: security.and_then(|s| s.email),
             })
             .into_response()
@@ -1080,6 +1086,30 @@ pub async fn lock_heartbeat(State(state): State<Arc<AppState>>, headers: HeaderM
     match state.auth.heartbeat(user_id, &sid).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => StatusCode::LOCKED.into_response(),
+        Err(err) => auth_error_response(err),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct LockSettingsBody {
+    pub idle_minutes: i64,
+}
+
+/// `PATCH /security/lock/settings {"idle_minutes": n}` — 204, 400 outside
+/// 1..=300. Needs a device session (401 for a sid-less token) and, when the
+/// lock is on, an unlocked one (423 from the lock guard). Works with the
+/// lock off too.
+pub async fn set_lock_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<LockSettingsBody>,
+) -> Response {
+    let (user_id, _sid) = match bearer_session(&headers, &state.auth) {
+        Ok(session) => session,
+        Err(status) => return status.into_response(),
+    };
+    match state.auth.set_lock_idle_minutes(user_id, body.idle_minutes).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => auth_error_response(err),
     }
 }

@@ -126,6 +126,7 @@ mod tests {
         assert!(!is_lock_exempt(&post, "/me"));
         assert!(!is_lock_exempt(&post, "/security/lock/setup"));
         assert!(!is_lock_exempt(&post, "/security/lock/disable"));
+        assert!(!is_lock_exempt(&Method::PATCH, "/security/lock/settings"));
         assert!(!is_lock_exempt(&get, "/media/1/2"));
         assert!(!is_lock_exempt(&get, "/healthz"));
         assert!(!is_lock_exempt(&get, "/authx"));

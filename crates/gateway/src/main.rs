@@ -94,6 +94,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/security/lock/lock", post(http::lock_session))
         .route("/security/lock/heartbeat", post(http::lock_heartbeat))
         .route("/security/lock/reset-with-password", post(http::reset_lock_with_password))
+        .route("/security/lock/settings", patch(http::set_lock_settings))
         .route("/account/email", patch(http::set_email))
         .route("/security/lock/recovery/request", post(http::request_lock_recovery))
         .route("/security/lock/recovery/confirm", post(http::confirm_lock_recovery))

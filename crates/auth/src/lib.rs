@@ -48,6 +48,8 @@ pub struct AvatarSummary {
 pub struct SecurityInfo {
     pub lock_enabled: bool,
     pub email: Option<String>,
+    /// Client-side auto-lock time; the server only stores it.
+    pub lock_idle_minutes: i32,
 }
 
 pub enum PasscodeVerifyOutcome {
@@ -454,12 +456,30 @@ impl AuthService {
     /// never exposed by a lookup of another user (`/users/lookup`,
     /// `/users/search`) — only the caller's own `/me` response may see it.
     pub async fn find_security_info(&self, user_id: i64) -> Result<Option<SecurityInfo>, AuthError> {
-        let row: Option<(bool, Option<String>)> =
-            sqlx::query_as("select lock_enabled, email from users where id = $1")
+        let row: Option<(bool, Option<String>, i32)> =
+            sqlx::query_as("select lock_enabled, email, lock_idle_minutes from users where id = $1")
                 .bind(user_id)
                 .fetch_optional(&self.pool)
                 .await?;
-        Ok(row.map(|(lock_enabled, email)| SecurityInfo { lock_enabled, email }))
+        Ok(row.map(|(lock_enabled, email, lock_idle_minutes)| SecurityInfo {
+            lock_enabled,
+            email,
+            lock_idle_minutes,
+        }))
+    }
+
+    /// Per-user auto-lock time in minutes, `IDLE_MINUTES_RANGE` (1..=300).
+    /// Allowed whether or not the lock is on.
+    pub async fn set_lock_idle_minutes(&self, user_id: i64, minutes: i64) -> Result<(), AuthError> {
+        if !lock::IDLE_MINUTES_RANGE.contains(&minutes) {
+            return Err(AuthError::InvalidIdleMinutes);
+        }
+        sqlx::query("update users set lock_idle_minutes = $1 where id = $2")
+            .bind(minutes as i32)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Minimal shape-only validation (non-empty, has `@` and `.`, ≤254
