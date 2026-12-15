@@ -32,6 +32,8 @@ pub enum AuthError {
     RecoveryTokenInvalid,
     #[error("idle_minutes must be between 1 and 300")]
     InvalidIdleMinutes,
+    #[error("idle_seconds must be between 10 and 2592000")]
+    InvalidIdleSeconds,
     #[error("device session is no longer valid; log in again")]
     SessionInvalid,
 }

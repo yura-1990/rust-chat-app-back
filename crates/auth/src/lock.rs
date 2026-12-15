@@ -3,8 +3,16 @@ use crate::error::AuthError;
 pub const MAX_FAILED_ATTEMPTS: i32 = 3;
 pub const LOCKOUT_MS: i64 = 30_000;
 
-/// Allowed range for the per-user auto-lock time (`users.lock_idle_minutes`).
+/// Legacy `{"idle_minutes": n}` range accepted by the settings endpoint.
 pub const IDLE_MINUTES_RANGE: std::ops::RangeInclusive<i64> = 1..=300;
+/// Per-user auto-lock time, `users.lock_idle_seconds`: 10 s .. 30 days.
+pub const IDLE_SECONDS_RANGE: std::ops::RangeInclusive<i64> = 10..=2_592_000;
+
+/// `lock_idle_minutes` as still reported by `/me` for older clients:
+/// whole minutes, rounded up.
+pub fn idle_minutes_for_seconds(seconds: i32) -> i32 {
+    (seconds + 59) / 60
+}
 
 pub const PASSCODE_MIN_CHARS: usize = 4;
 pub const PASSCODE_MAX_CHARS: usize = 32;
@@ -82,6 +90,19 @@ mod recovery_tests {
     fn hash_is_deterministic() {
         let token = generate_recovery_token();
         assert_eq!(hash_recovery_token(&token), hash_recovery_token(&token));
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::idle_minutes_for_seconds;
+
+    #[test]
+    fn minutes_round_up() {
+        assert_eq!(idle_minutes_for_seconds(10), 1);
+        assert_eq!(idle_minutes_for_seconds(60), 1);
+        assert_eq!(idle_minutes_for_seconds(61), 2);
+        assert_eq!(idle_minutes_for_seconds(2_592_000), 43_200);
     }
 }
 

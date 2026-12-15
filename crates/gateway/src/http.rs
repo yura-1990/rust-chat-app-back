@@ -76,7 +76,9 @@ pub(crate) fn auth_error_response(err: AuthError) -> Response {
         AuthError::InvalidCredentials | AuthError::InvalidToken | AuthError::SessionInvalid => StatusCode::UNAUTHORIZED,
         AuthError::WeakPassword | AuthError::InvalidHandle | AuthError::BioTooLong => StatusCode::BAD_REQUEST,
         AuthError::InvalidPasscode | AuthError::PasscodeRequired | AuthError::LockNotEnabled => StatusCode::BAD_REQUEST,
-        AuthError::InvalidEmail | AuthError::RecoveryTokenInvalid | AuthError::InvalidIdleMinutes => {
+        AuthError::InvalidEmail | AuthError::RecoveryTokenInvalid
+        | AuthError::InvalidIdleMinutes
+        | AuthError::InvalidIdleSeconds => {
             StatusCode::BAD_REQUEST
         }
         AuthError::EmailTaken => StatusCode::CONFLICT,
@@ -892,6 +894,9 @@ pub struct MeResponse {
     /// Auto-lock time in minutes (1..=300, default 1); the client uses it to
     /// decide when to stop heartbeating and lock.
     pub lock_idle_minutes: i32,
+    /// Auto-lock time in seconds (10..=2592000, default 60). Supersedes
+    /// `lock_idle_minutes`, which is now `ceil(lock_idle_seconds / 60)`.
+    pub lock_idle_seconds: i32,
     pub email: Option<String>,
 }
 
@@ -906,6 +911,7 @@ pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                 Ok(security) => security,
                 Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             };
+            let idle_seconds = security.as_ref().map(|s| s.lock_idle_seconds).unwrap_or(60);
             let session_locked = match state.auth.lock_state(claims.user_id, claims.sid.as_deref()).await {
                 Ok(lock) => lock.is_some_and(|lock| lock.is_locked()),
                 Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -918,7 +924,8 @@ pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                 avatar_url: user.active_avatar_media_id.map(|id| state.media.avatar_url(id)),
                 lock_enabled: security.as_ref().map(|s| s.lock_enabled).unwrap_or(false),
                 session_locked,
-                lock_idle_minutes: security.as_ref().map(|s| s.lock_idle_minutes).unwrap_or(1),
+                lock_idle_minutes: chat_auth::lock::idle_minutes_for_seconds(idle_seconds),
+                lock_idle_seconds: idle_seconds,
                 email: security.and_then(|s| s.email),
             })
             .into_response()
@@ -1092,11 +1099,14 @@ pub async fn lock_heartbeat(State(state): State<Arc<AppState>>, headers: HeaderM
 
 #[derive(Deserialize)]
 pub struct LockSettingsBody {
-    pub idle_minutes: i64,
+    pub idle_seconds: Option<i64>,
+    /// Legacy; ignored when `idle_seconds` is present.
+    pub idle_minutes: Option<i64>,
 }
 
-/// `PATCH /security/lock/settings {"idle_minutes": n}` — 204, 400 outside
-/// 1..=300. Needs a device session (401 for a sid-less token) and, when the
+/// `PATCH /security/lock/settings {"idle_seconds": n}` — 204, 400 outside
+/// 10..=2592000. Legacy `{"idle_minutes": n}` (1..=300) still accepted.
+/// Needs a device session (401 for a sid-less token) and, when the
 /// lock is on, an unlocked one (423 from the lock guard). Works with the
 /// lock off too.
 pub async fn set_lock_settings(
@@ -1108,7 +1118,14 @@ pub async fn set_lock_settings(
         Ok(session) => session,
         Err(status) => return status.into_response(),
     };
-    match state.auth.set_lock_idle_minutes(user_id, body.idle_minutes).await {
+    let result = match (body.idle_seconds, body.idle_minutes) {
+        (Some(seconds), _) => state.auth.set_lock_idle_seconds(user_id, seconds).await,
+        (None, Some(minutes)) => state.auth.set_lock_idle_minutes(user_id, minutes).await,
+        (None, None) => {
+            return (StatusCode::BAD_REQUEST, "idle_seconds or idle_minutes is required").into_response();
+        }
+    };
+    match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => auth_error_response(err),
     }

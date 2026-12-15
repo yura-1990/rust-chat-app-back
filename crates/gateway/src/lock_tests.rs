@@ -823,3 +823,54 @@ async fn credential_only_on_dead_session_is_401() {
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+// --- Round 6: auto-lock time in seconds -----------------------------------
+
+#[tokio::test]
+async fn idle_seconds_default_update_and_bounds() {
+    let Some(h) = harness().await else { return };
+    let (_, _, token) = h.register().await;
+    let (_, me) = h.get("/me", &token).await;
+    assert_eq!((me["lock_idle_seconds"].clone(), me["lock_idle_minutes"].clone()), (json!(60), json!(1)));
+
+    for (seconds, minutes) in [(10, 1), (90, 2), (3600, 60), (2_592_000, 43_200)] {
+        assert_eq!(patch_settings(&h, &token, json!({ "idle_seconds": seconds })).await, StatusCode::NO_CONTENT);
+        let (_, me) = h.get("/me", &token).await;
+        assert_eq!(me["lock_idle_seconds"], seconds);
+        assert_eq!(me["lock_idle_minutes"], minutes, "ceil(seconds / 60)");
+    }
+
+    for bad in [9, 0, -1, 2_592_001] {
+        let (status, body) = h
+            .send(
+                reqwest::Method::PATCH,
+                "/security/lock/settings",
+                Some(&token),
+                Some(json!({ "idle_seconds": bad })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(body, json!("idle_seconds must be between 10 and 2592000"));
+    }
+    assert_eq!(h.get("/me", &token).await.1["lock_idle_seconds"], 2_592_000, "unchanged by rejects");
+
+    // Legacy minutes still accepted, stored as seconds.
+    assert_eq!(patch_settings(&h, &token, json!({ "idle_minutes": 5 })).await, StatusCode::NO_CONTENT);
+    let (_, me) = h.get("/me", &token).await;
+    assert_eq!((me["lock_idle_seconds"].clone(), me["lock_idle_minutes"].clone()), (json!(300), json!(5)));
+
+    // Neither field.
+    assert_eq!(patch_settings(&h, &token, json!({})).await, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn idle_seconds_needs_unlocked_session() {
+    let Some(h) = harness().await else { return };
+    let (username, user_id, token) = h.register_locked_user().await;
+    assert_eq!(patch_settings(&h, &token, json!({ "idle_seconds": 30 })).await, StatusCode::NO_CONTENT);
+    assert_eq!(h.post("/security/lock/lock", &token, json!({})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(patch_settings(&h, &token, json!({ "idle_seconds": 600 })).await, StatusCode::LOCKED);
+    let legacy = legacy_token(user_id, &username);
+    assert_eq!(patch_settings(&h, &legacy, json!({ "idle_seconds": 600 })).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(h.get("/me", &token).await.1["lock_idle_seconds"], 30);
+}
