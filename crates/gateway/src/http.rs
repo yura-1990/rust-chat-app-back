@@ -1118,7 +1118,9 @@ pub async fn set_lock_settings(
 pub struct ResetWithPasswordBody {
     pub username: String,
     pub password: String,
-    pub new_passcode: String,
+    /// Optional: absent = check the credentials only (same counter and
+    /// outcomes), without changing the passcode or unlocking the session.
+    pub new_passcode: Option<String>,
 }
 
 /// `POST /security/lock/reset-with-password` — forgot-PIN with the account
@@ -1135,7 +1137,7 @@ pub async fn reset_lock_with_password(
     };
     match state
         .auth
-        .reset_passcode_with_password(user_id, &sid, &body.username, &body.password, &body.new_passcode)
+        .reset_passcode_with_password(user_id, &sid, &body.username, &body.password, body.new_passcode.as_deref())
         .await
     {
         Ok(chat_auth::PasscodeVerifyOutcome::WrongPasscode { attempts_remaining }) => (

@@ -190,17 +190,21 @@ impl AuthService {
     /// failure (`WrongPasscode`), counted on the same `lock_failed_attempts`
     /// counter as the PIN — 3 wrong -> `ForceLogout` + `LOCKOUT_MS`. The
     /// password hash is always checked, even on a username mismatch, so
-    /// timing doesn't tell the two apart either. Success sets the new
-    /// passcode, resets the counter and unlocks this device session.
+    /// timing doesn't tell the two apart either. Success resets the counter;
+    /// with `new_passcode` it also sets the new passcode and unlocks this
+    /// device session, without it (credential check only) nothing else
+    /// changes.
     pub async fn reset_passcode_with_password(
         &self,
         user_id: i64,
         sid: &str,
         username: &str,
         password: &str,
-        new_passcode: &str,
+        new_passcode: Option<&str>,
     ) -> Result<PasscodeVerifyOutcome, AuthError> {
-        lock::validate_passcode(new_passcode)?;
+        if let Some(new_passcode) = new_passcode {
+            lock::validate_passcode(new_passcode)?;
+        }
 
         let mut tx = self.pool.begin().await?;
         let row: Option<(String, String, bool, i32, Option<i64>)> = sqlx::query_as(
@@ -224,15 +228,28 @@ impl AuthService {
 
         let password_ok = password::verify(password, &password_hash).is_ok();
         if password_ok && real_username == username {
-            let hash = password::hash(new_passcode)?;
-            sqlx::query(
-                "update users set lock_passcode_hash = $1, lock_failed_attempts = 0, lock_locked_until = null where id = $2",
-            )
-            .bind(&hash)
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
-            unlock_session(&mut tx, user_id, sid).await?;
+            match new_passcode {
+                Some(new_passcode) => {
+                    let hash = password::hash(new_passcode)?;
+                    sqlx::query(
+                        "update users set lock_passcode_hash = $1, lock_failed_attempts = 0, lock_locked_until = null where id = $2",
+                    )
+                    .bind(&hash)
+                    .bind(user_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    unlock_session(&mut tx, user_id, sid).await?;
+                }
+                // Credential check only (the client asks for the new
+                // passcode next): reset the counter like a correct PIN,
+                // but leave the passcode and the session lock alone.
+                None => {
+                    sqlx::query("update users set lock_failed_attempts = 0, lock_locked_until = null where id = $1")
+                        .bind(user_id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
             tx.commit().await?;
             return Ok(PasscodeVerifyOutcome::Ok);
         }

@@ -730,3 +730,96 @@ async fn idle_minutes_sid_less_token_is_401_even_with_lock_off() {
     let legacy = legacy_token(user_id, &username);
     assert_eq!(patch_settings(&h, &legacy, json!({ "idle_minutes": 5 })).await, StatusCode::UNAUTHORIZED);
 }
+
+// --- Round 5: reset-with-password without new_passcode = credential check --
+
+async fn passcode_hash(pool: &PgPool, user_id: i64) -> Option<String> {
+    let (hash,): (Option<String>,) = sqlx::query_as("select lock_passcode_hash from users where id = $1")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    hash
+}
+
+#[tokio::test]
+async fn credential_only_success_changes_nothing_but_the_counter() {
+    let Some(h) = harness().await else { return };
+    let (username, user_id, token) = h.register_locked_user().await;
+    assert_eq!(h.post("/security/lock/lock", &token, json!({})).await.0, StatusCode::NO_CONTENT);
+    let (_, body) = h.post("/security/lock/verify", &token, json!({ "passcode": "0000" })).await;
+    assert_eq!(body["attempts_remaining"], 2);
+    let hash_before = passcode_hash(&h.pool, user_id).await;
+
+    let (status, body) = h
+        .post(
+            "/security/lock/reset-with-password",
+            &token,
+            json!({ "username": username, "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!((status, body), (StatusCode::OK, json!({ "ok": true })));
+    assert_eq!(failed_attempts(&h.pool, user_id).await, 0, "success resets the counter");
+    assert_eq!(passcode_hash(&h.pool, user_id).await, hash_before, "passcode untouched");
+    assert_eq!(h.unlocked_until(user_id).await, Some(0), "session stays locked");
+    assert_eq!(h.get("/chats", &token).await.0, StatusCode::LOCKED);
+    let (_, me) = h.get("/me", &token).await;
+    assert_eq!((me["lock_enabled"].clone(), me["session_locked"].clone()), (json!(true), json!(true)));
+    let (_, body) = h.post("/security/lock/verify", &token, json!({ "passcode": "1234" })).await;
+    assert_eq!(body, json!({ "ok": true }), "old passcode still works");
+}
+
+#[tokio::test]
+async fn credential_only_wrong_three_times_forces_logout() {
+    let Some(h) = harness().await else { return };
+    let (username, user_id, token) = h.register_locked_user().await;
+    assert_eq!(h.post("/security/lock/lock", &token, json!({})).await.0, StatusCode::NO_CONTENT);
+    let (_, body) = h
+        .post(
+            "/security/lock/reset-with-password",
+            &token,
+            json!({ "username": "someone_else", "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(body, json!({ "ok": false, "reason": "wrong_credentials", "attempts_remaining": 2 }));
+    let wrong = json!({ "username": username, "password": "nope-nope" });
+    let (_, body) = h.post("/security/lock/reset-with-password", &token, wrong.clone()).await;
+    assert_eq!(body, json!({ "ok": false, "reason": "wrong_credentials", "attempts_remaining": 1 }));
+    let (status, body) = h.post("/security/lock/reset-with-password", &token, wrong).await;
+    assert_eq!((status, body), (StatusCode::OK, json!({ "ok": false, "reason": "force_logout" })));
+    assert_eq!(h.unlocked_until(user_id).await, None, "session row deleted");
+
+    // Fresh session: lockout applies to the credential-only form too.
+    let (_, body) = h
+        .send(
+            reqwest::Method::POST,
+            "/auth/login",
+            None,
+            Some(json!({ "username": username, "password": PASSWORD })),
+        )
+        .await;
+    let fresh = body["token"].as_str().unwrap();
+    let (_, body) = h
+        .post(
+            "/security/lock/reset-with-password",
+            fresh,
+            json!({ "username": username, "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(body["reason"], "locked_out");
+}
+
+#[tokio::test]
+async fn credential_only_on_dead_session_is_401() {
+    let Some(h) = harness().await else { return };
+    let (username, user_id, token) = h.register_locked_user().await;
+    set_session_until(&h.pool, user_id, None).await;
+    let (status, _) = h
+        .post(
+            "/security/lock/reset-with-password",
+            &token,
+            json!({ "username": username, "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
