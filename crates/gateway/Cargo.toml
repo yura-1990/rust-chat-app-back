@@ -33,3 +33,4 @@ regex = "1"
 
 [dev-dependencies]
 jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
+tokio-tungstenite = "0.29"

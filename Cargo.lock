@@ -931,6 +931,7 @@ dependencies = [
  "sha2 0.11.1",
  "sqlx",
  "tokio",
+ "tokio-tungstenite",
  "tower-http",
  "tracing",
  "tracing-subscriber",

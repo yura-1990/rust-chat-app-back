@@ -23,6 +23,7 @@ const PASSWORD: &str = "correct-horse-1";
 
 struct Harness {
     base: String,
+    addr: std::net::SocketAddr,
     pool: PgPool,
     http: reqwest::Client,
 }
@@ -49,19 +50,27 @@ async fn harness() -> Option<Harness> {
     assert_eq!(db, "chat_secret_test", "lock tests must only ever run against chat_secret_test");
     sqlx::migrate!("../../migrations").run(&pool).await.expect("migrate chat_secret_test");
 
-    // Nothing these tests call publishes to NATS; don't require a server.
+    // Lock notifications to open sockets go over NATS, so the WS tests
+    // need a server at NATS_URL (default 127.0.0.1:4222); HTTP-only tests
+    // don't, hence retry_on_initial_connect.
+    let nats_url = std::env::var("NATS_URL").unwrap_or_else(|_| "127.0.0.1:4222".to_string());
     let nats = async_nats::ConnectOptions::new()
         .retry_on_initial_connect()
-        .connect("127.0.0.1:4222")
+        .connect(nats_url)
         .await
         .expect("nats client");
 
+    // Tests run in parallel, each with its own generators: distinct worker
+    // ids so two harnesses can't mint the same user id in the same ms.
+    static NEXT_WORKER: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(600);
+    let worker = NEXT_WORKER.fetch_add(3, std::sync::atomic::Ordering::Relaxed);
+    assert!(worker + 2 <= 1023, "out of snowflake worker ids");
     let state = Arc::new(AppState {
-        auth: AuthService::new(pool.clone(), SnowflakeGenerator::new(901), JWT_SECRET.to_string()),
-        chat: ChatService::new(pool.clone(), SnowflakeGenerator::new(902)),
+        auth: AuthService::new(pool.clone(), SnowflakeGenerator::new(worker), JWT_SECRET.to_string()),
+        chat: ChatService::new(pool.clone(), SnowflakeGenerator::new(worker + 1)),
         nats,
         media: MediaStore::new(std::env::temp_dir().join("app-lock-v2-test-media"), JWT_SECRET.to_string()),
-        media_ids: SnowflakeGenerator::new(903),
+        media_ids: SnowflakeGenerator::new(worker + 2),
         link_preview_client: crate::link_preview::build_client(),
         link_previews: std::sync::Mutex::new(std::collections::HashMap::new()),
     });
@@ -72,6 +81,7 @@ async fn harness() -> Option<Harness> {
     });
     Some(Harness {
         base: format!("http://{addr}"),
+        addr,
         pool,
         http: reqwest::Client::new(),
     })
@@ -302,8 +312,7 @@ async fn reset_with_password_shares_counter_with_pin_and_forces_logout() {
             json!({ "username": username, "password": PASSWORD, "new_passcode": "5678" }),
         )
         .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["reason"], "locked_out");
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "dead session: 401 before any credential check, {body}");
 
     // A fresh login gets a new, unlocked session.
     let (status, body) = h
@@ -317,6 +326,16 @@ async fn reset_with_password_shares_counter_with_pin_and_forces_logout() {
     assert_eq!(status, StatusCode::OK);
     let fresh = body["token"].as_str().unwrap();
     assert_eq!(h.get("/chats", fresh).await.0, StatusCode::OK);
+    // The 30 s lockout is per user, so it still applies on the new session.
+    let (status, body) = h
+        .post(
+            "/security/lock/reset-with-password",
+            fresh,
+            json!({ "username": username, "password": PASSWORD, "new_passcode": "5678" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["reason"], "locked_out");
 }
 
 #[tokio::test]
@@ -404,4 +423,214 @@ async fn no_bearer_and_bad_token_pass_through_to_handlers() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(h.get("/chats", "not-a-token").await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(h.send(reqwest::Method::GET, "/health", None, None).await.0, StatusCode::OK);
+}
+
+async fn set_session_until(pool: &PgPool, user_id: i64, until: Option<i64>) {
+    match until {
+        Some(ms) => sqlx::query("update lock_sessions set unlocked_until_ms = $2 where user_id = $1")
+            .bind(user_id)
+            .bind(ms)
+            .execute(pool)
+            .await
+            .unwrap(),
+        None => sqlx::query("delete from lock_sessions where user_id = $1")
+            .bind(user_id)
+            .execute(pool)
+            .await
+            .unwrap(),
+    };
+}
+
+async fn failed_attempts(pool: &PgPool, user_id: i64) -> i32 {
+    let (n,): (i32,) = sqlx::query_as("select lock_failed_attempts from users where id = $1")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    n
+}
+
+// --- Fix round: I1 — every ForceLogout ends the device session -----------
+
+#[tokio::test]
+async fn three_wrong_pins_via_disable_end_the_session() {
+    let Some(h) = harness().await else { return };
+    let (_, user_id, token) = h.register_locked_user().await;
+    for remaining in [2, 1] {
+        let (_, body) = h.post("/security/lock/disable", &token, json!({ "passcode": "0000" })).await;
+        assert_eq!(body["attempts_remaining"], remaining);
+    }
+    let (status, body) = h.post("/security/lock/disable", &token, json!({ "passcode": "0000" })).await;
+    assert_eq!((status, body), (StatusCode::OK, json!({ "ok": false, "reason": "force_logout" })));
+    assert_eq!(h.unlocked_until(user_id).await, None, "session row deleted");
+    assert_eq!(h.get("/chats", &token).await.0, StatusCode::LOCKED);
+    assert_eq!(h.post("/security/lock/heartbeat", &token, json!({})).await.0, StatusCode::LOCKED);
+    assert_eq!(h.post("/security/lock/lock", &token, json!({})).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn three_wrong_pins_via_setup_and_email_end_the_session() {
+    let Some(h) = harness().await else { return };
+    let (_, user_id, token) = h.register_locked_user().await;
+    let (_, body) = h
+        .post("/security/lock/setup", &token, json!({ "passcode": "9999", "current_passcode": "0000" }))
+        .await;
+    assert_eq!(body["attempts_remaining"], 2);
+    let (_, body) = h
+        .send(
+            reqwest::Method::PATCH,
+            "/account/email",
+            Some(&token),
+            Some(json!({ "email": "a@b.co", "current_passcode": "0000" })),
+        )
+        .await;
+    assert_eq!(body["attempts_remaining"], 1);
+    let (_, body) = h
+        .post("/security/lock/setup", &token, json!({ "passcode": "9999", "current_passcode": "0000" }))
+        .await;
+    assert_eq!(body, json!({ "ok": false, "reason": "force_logout" }));
+    assert_eq!(h.unlocked_until(user_id).await, None, "session row deleted");
+    assert_eq!(h.get("/chats", &token).await.0, StatusCode::LOCKED);
+}
+
+// --- Fix round: M3 — a dead session is not a PIN/password oracle ----------
+
+#[tokio::test]
+async fn dead_session_gets_401_before_any_credential_check() {
+    let Some(h) = harness().await else { return };
+    let (username, user_id, token) = h.register_locked_user().await;
+    // One recorded miss, then the session disappears.
+    let (_, body) = h.post("/security/lock/verify", &token, json!({ "passcode": "0000" })).await;
+    assert_eq!(body["attempts_remaining"], 2);
+    set_session_until(&h.pool, user_id, None).await;
+
+    for passcode in ["1234", "0000"] {
+        let (status, _) = h.post("/security/lock/verify", &token, json!({ "passcode": passcode })).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "verify {passcode}");
+    }
+    for password in [PASSWORD, "wrong-password"] {
+        let (status, _) = h
+            .post(
+                "/security/lock/reset-with-password",
+                &token,
+                json!({ "username": username, "password": password, "new_passcode": "5678" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "reset {password}");
+    }
+    assert_eq!(failed_attempts(&h.pool, user_id).await, 1, "counter untouched by a dead session");
+}
+
+// --- Fix round: M4 — setup needs a live device session -------------------
+
+#[tokio::test]
+async fn setup_refused_without_live_session() {
+    let Some(h) = harness().await else { return };
+    let (username, user_id, token) = h.register().await;
+    let legacy = legacy_token(user_id, &username);
+    let (status, _) = h.post("/security/lock/setup", &legacy, json!({ "passcode": "1234" })).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "sid-less token");
+
+    set_session_until(&h.pool, user_id, None).await;
+    let (status, _) = h.post("/security/lock/setup", &token, json!({ "passcode": "1234" })).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "session row gone");
+    assert_eq!(h.get("/me", &token).await.1["lock_enabled"], false);
+}
+
+// --- Fix round: I2 — sockets close as soon as the session locks ----------
+
+mod ws {
+    use super::*;
+    use chat_proto::chat::v1::envelope::Payload;
+    use chat_proto::chat::v1::{Envelope, Hello, Op};
+    use futures_util::{SinkExt, StreamExt};
+    use prost::Message as _;
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message;
+
+    type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+    pub(super) async fn hello(h: &Harness, token: &str) -> Socket {
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", h.addr)).await.unwrap();
+        let envelope = Envelope {
+            op: Op::Hello as i32,
+            seq: 1,
+            payload: Some(Payload::Hello(Hello {
+                token: token.to_string(),
+                device_id: "test".to_string(),
+            })),
+        };
+        socket.send(Message::Binary(envelope.encode_to_vec().into())).await.unwrap();
+        socket
+    }
+
+    /// Next frame within `within`: `Ok(code)` for a close frame, `Err(())`
+    /// for a data frame; panics on timeout.
+    pub(super) async fn next_frame(socket: &mut Socket, within: Duration) -> Result<u16, ()> {
+        let frame = tokio::time::timeout(within, socket.next()).await.expect("frame in time");
+        match frame {
+            Some(Ok(Message::Close(Some(frame)))) => Ok(frame.code.into()),
+            Some(Ok(Message::Close(None))) | None => Ok(0),
+            Some(Ok(_)) => Err(()),
+            Some(Err(err)) => panic!("ws error {err}"),
+        }
+    }
+
+    pub(super) async fn expect_hello_ack(socket: &mut Socket) {
+        assert_eq!(next_frame(socket, Duration::from_secs(5)).await, Err(()), "hello ack");
+    }
+
+    pub(super) async fn expect_locked_close(socket: &mut Socket, within: Duration) {
+        loop {
+            match next_frame(socket, within).await {
+                Ok(code) => {
+                    assert_eq!(code, crate::ws::CLOSE_LOCKED);
+                    return;
+                }
+                Err(()) => continue,
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn ws_hello_refused_when_locked() {
+    let Some(h) = harness().await else { return };
+    let (_, _, token) = h.register_locked_user().await;
+    assert_eq!(h.post("/security/lock/lock", &token, json!({})).await.0, StatusCode::NO_CONTENT);
+    let mut socket = ws::hello(&h, &token).await;
+    ws::expect_locked_close(&mut socket, std::time::Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn ws_closes_immediately_on_lock() {
+    let Some(h) = harness().await else { return };
+    let (_, _, token) = h.register_locked_user().await;
+    let mut socket = ws::hello(&h, &token).await;
+    ws::expect_hello_ack(&mut socket).await;
+    assert_eq!(h.post("/security/lock/lock", &token, json!({})).await.0, StatusCode::NO_CONTENT);
+    ws::expect_locked_close(&mut socket, std::time::Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn ws_closes_immediately_on_force_logout() {
+    let Some(h) = harness().await else { return };
+    let (_, _, token) = h.register_locked_user().await;
+    let mut socket = ws::hello(&h, &token).await;
+    ws::expect_hello_ack(&mut socket).await;
+    for _ in 0..3 {
+        h.post("/security/lock/disable", &token, json!({ "passcode": "0000" })).await;
+    }
+    ws::expect_locked_close(&mut socket, std::time::Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn ws_closes_soon_after_idle_expiry() {
+    let Some(h) = harness().await else { return };
+    let (_, user_id, token) = h.register_locked_user().await;
+    let mut socket = ws::hello(&h, &token).await;
+    ws::expect_hello_ack(&mut socket).await;
+    // No API call at all: the session just runs out.
+    set_session_until(&h.pool, user_id, Some(now_ms() - 1)).await;
+    ws::expect_locked_close(&mut socket, std::time::Duration::from_secs(7)).await;
 }

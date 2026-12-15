@@ -152,15 +152,6 @@ impl AuthService {
         }))
     }
 
-    pub async fn session_unlocked(&self, sid: &str) -> Result<bool, AuthError> {
-        let row: Option<(bool,)> = sqlx::query_as("select unlocked_until_ms > $2 from lock_sessions where sid = $1")
-            .bind(sid)
-            .bind(now_ms())
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.map(|(unlocked,)| unlocked).unwrap_or(false))
-    }
-
     /// Locks this device session now. `Ok(false)` if the session row
     /// doesn't exist (e.g. force-logged-out).
     pub async fn lock_session(&self, user_id: i64, sid: &str) -> Result<bool, AuthError> {
@@ -192,51 +183,6 @@ impl AuthService {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Unlocks the session for `SESSION_IDLE_MS`. `Ok(false)` if the row
-    /// doesn't exist.
-    pub async fn unlock_session(&self, user_id: i64, sid: &str) -> Result<bool, AuthError> {
-        let result = sqlx::query("update lock_sessions set unlocked_until_ms = $3 where sid = $1 and user_id = $2")
-            .bind(sid)
-            .bind(user_id)
-            .bind(now_ms() + lock::SESSION_IDLE_MS)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Ends a device session for good: with the row gone, its token can
-    /// never be unlocked again and the client must log in.
-    async fn end_session(&self, user_id: i64, sid: &str) -> Result<(), AuthError> {
-        sqlx::query("delete from lock_sessions where sid = $1 and user_id = $2")
-            .bind(sid)
-            .bind(user_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    /// `/security/lock/verify`: `verify_passcode`, and on success unlocks
-    /// the caller's device session. On `ForceLogout` the session is ended.
-    /// `Err(SessionInvalid)` if the session row is gone.
-    pub async fn unlock_with_passcode(
-        &self,
-        user_id: i64,
-        sid: &str,
-        passcode: &str,
-    ) -> Result<PasscodeVerifyOutcome, AuthError> {
-        let outcome = self.verify_passcode(user_id, passcode).await?;
-        match outcome {
-            PasscodeVerifyOutcome::Ok => {
-                if !self.unlock_session(user_id, sid).await? {
-                    return Err(AuthError::SessionInvalid);
-                }
-            }
-            PasscodeVerifyOutcome::ForceLogout => self.end_session(user_id, sid).await?,
-            _ => {}
-        }
-        Ok(outcome)
-    }
-
     /// Forgot-PIN with the account login + password (App Lock v2). Allowed
     /// while locked. A wrong username and a wrong password are the same
     /// failure (`WrongPasscode`), counted on the same `lock_failed_attempts`
@@ -264,6 +210,9 @@ impl AuthService {
         let Some((real_username, password_hash, true, failed_attempts, locked_until)) = row else {
             return Err(AuthError::LockNotEnabled);
         };
+        // Before any lockout/credential check, so a dead session learns
+        // nothing and can't move the counter.
+        lock_live_session(&mut tx, user_id, sid).await?;
 
         if let Some(ms) = locked_until
             && ms > lock::now_ms()
@@ -281,26 +230,13 @@ impl AuthService {
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
-            let unlocked = sqlx::query("update lock_sessions set unlocked_until_ms = $3 where sid = $1 and user_id = $2")
-                .bind(sid)
-                .bind(user_id)
-                .bind(now_ms() + lock::SESSION_IDLE_MS)
-                .execute(&mut *tx)
-                .await?;
-            if unlocked.rows_affected() == 0 {
-                // Session was force-logged-out: don't change the PIN on
-                // behalf of a dead session.
-                return Err(AuthError::SessionInvalid);
-            }
+            unlock_session(&mut tx, user_id, sid).await?;
             tx.commit().await?;
             return Ok(PasscodeVerifyOutcome::Ok);
         }
 
-        let outcome = record_failed_attempt(&mut tx, user_id, failed_attempts).await?;
+        let outcome = record_failed_attempt(&mut tx, user_id, sid, failed_attempts).await?;
         tx.commit().await?;
-        if matches!(outcome, PasscodeVerifyOutcome::ForceLogout) {
-            self.end_session(user_id, sid).await?;
-        }
         Ok(outcome)
     }
 
@@ -535,9 +471,12 @@ impl AuthService {
     /// without ever guessing it — so changing it then requires the current
     /// passcode, verified through the same shared attempt counter
     /// `verify_passcode` already enforces for `/verify`/`/disable`.
+    /// `sid` is required only when the lock is on (the PIN check needs a
+    /// live device session); `Err(SessionInvalid)` otherwise.
     pub async fn set_email(
         &self,
         user_id: i64,
+        sid: Option<&str>,
         email: Option<&str>,
         current_passcode: Option<&str>,
     ) -> Result<PasscodeVerifyOutcome, AuthError> {
@@ -556,7 +495,8 @@ impl AuthService {
             let Some(current_passcode) = current_passcode else {
                 return Err(AuthError::PasscodeRequired);
             };
-            match self.verify_passcode(user_id, current_passcode).await? {
+            let sid = sid.ok_or(AuthError::SessionInvalid)?;
+            match self.verify_passcode(user_id, sid, current_passcode).await? {
                 PasscodeVerifyOutcome::Ok => {}
                 other => return Ok(other),
             }
@@ -639,12 +579,23 @@ impl AuthService {
         Ok(())
     }
 
-    /// Locks the user's row for the duration of the check-then-update
-    /// (`for update` inside a transaction) so concurrent `/verify` calls
-    /// serialize instead of racing the read-then-write on
+    /// Every PIN check goes through here, always on behalf of one device
+    /// session (`sid`). Locks the user's row for the duration of the
+    /// check-then-update (`for update` inside a transaction) so concurrent
+    /// calls serialize instead of racing the read-then-write on
     /// `lock_failed_attempts` — without this, N parallel requests can each
     /// read the same pre-increment count and all slip past the lockout.
-    pub async fn verify_passcode(&self, user_id: i64, passcode: &str) -> Result<PasscodeVerifyOutcome, AuthError> {
+    ///
+    /// A missing session row is `Err(SessionInvalid)` before any lockout or
+    /// PIN check (no oracle, counter untouched). Success resets the counter
+    /// and unlocks the session for `SESSION_IDLE_MS`; the `MAX_FAILED_
+    /// ATTEMPTS`th miss deletes the session row (`ForceLogout`).
+    pub async fn verify_passcode(
+        &self,
+        user_id: i64,
+        sid: &str,
+        passcode: &str,
+    ) -> Result<PasscodeVerifyOutcome, AuthError> {
         lock::validate_passcode(passcode)?;
 
         let mut tx = self.pool.begin().await?;
@@ -657,6 +608,7 @@ impl AuthService {
         let Some((Some(hash), true, failed_attempts, locked_until)) = row else {
             return Err(AuthError::LockNotEnabled);
         };
+        lock_live_session(&mut tx, user_id, sid).await?;
 
         if let Some(ms) = locked_until
             && ms > lock::now_ms()
@@ -669,18 +621,23 @@ impl AuthService {
                 .bind(user_id)
                 .execute(&mut *tx)
                 .await?;
+            unlock_session(&mut tx, user_id, sid).await?;
             tx.commit().await?;
             return Ok(PasscodeVerifyOutcome::Ok);
         }
 
-        let outcome = record_failed_attempt(&mut tx, user_id, failed_attempts).await?;
+        let outcome = record_failed_attempt(&mut tx, user_id, sid, failed_attempts).await?;
         tx.commit().await?;
         Ok(outcome)
     }
 
+    /// Turns the lock on or changes the PIN. Needs a live device session
+    /// (`Err(SessionInvalid)` otherwise), which is unlocked on success so
+    /// the device that just typed the PIN isn't locked on the spot.
     pub async fn setup_passcode(
         &self,
         user_id: i64,
+        sid: &str,
         new_passcode: &str,
         current_passcode: Option<&str>,
     ) -> Result<PasscodeVerifyOutcome, AuthError> {
@@ -695,25 +652,34 @@ impl AuthService {
             let Some(current_passcode) = current_passcode else {
                 return Err(AuthError::PasscodeRequired);
             };
-            match self.verify_passcode(user_id, current_passcode).await? {
+            match self.verify_passcode(user_id, sid, current_passcode).await? {
                 PasscodeVerifyOutcome::Ok => {}
                 other => return Ok(other),
             }
         }
 
         let hash = password::hash(new_passcode)?;
+        let mut tx = self.pool.begin().await?;
+        lock_live_session(&mut tx, user_id, sid).await?;
         sqlx::query(
             "update users set lock_passcode_hash = $1, lock_enabled = true, lock_failed_attempts = 0, lock_locked_until = null where id = $2",
         )
         .bind(&hash)
         .bind(user_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        unlock_session(&mut tx, user_id, sid).await?;
+        tx.commit().await?;
         Ok(PasscodeVerifyOutcome::Ok)
     }
 
-    pub async fn disable_passcode(&self, user_id: i64, current_passcode: &str) -> Result<PasscodeVerifyOutcome, AuthError> {
-        match self.verify_passcode(user_id, current_passcode).await? {
+    pub async fn disable_passcode(
+        &self,
+        user_id: i64,
+        sid: &str,
+        current_passcode: &str,
+    ) -> Result<PasscodeVerifyOutcome, AuthError> {
+        match self.verify_passcode(user_id, sid, current_passcode).await? {
             PasscodeVerifyOutcome::Ok => {}
             other => return Ok(other),
         }
@@ -727,13 +693,44 @@ impl AuthService {
     }
 }
 
+/// Row-locks the caller's device session inside `tx`, or
+/// `Err(SessionInvalid)` if it no longer exists (force-logged-out).
+async fn lock_live_session(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: i64,
+    sid: &str,
+) -> Result<(), AuthError> {
+    let row: Option<(i32,)> = sqlx::query_as("select 1 from lock_sessions where sid = $1 and user_id = $2 for update")
+        .bind(sid)
+        .bind(user_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.map(|_| ()).ok_or(AuthError::SessionInvalid)
+}
+
+async fn unlock_session(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: i64,
+    sid: &str,
+) -> Result<(), AuthError> {
+    sqlx::query("update lock_sessions set unlocked_until_ms = $3 where sid = $1 and user_id = $2")
+        .bind(sid)
+        .bind(user_id)
+        .bind(now_ms() + lock::SESSION_IDLE_MS)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 /// Shared failure path for every lock credential check (PIN or account
-/// password): bumps `lock_failed_attempts`; on the `MAX_FAILED_ATTEMPTS`th
-/// miss resets it and starts a `LOCKOUT_MS` lockout -> `ForceLogout`.
-/// Runs inside the caller's `for update` transaction.
+/// password), always for one device session: bumps `lock_failed_attempts`;
+/// on the `MAX_FAILED_ATTEMPTS`th miss resets it, starts a `LOCKOUT_MS`
+/// lockout and deletes the session row -> `ForceLogout` (that token can
+/// never be unlocked again). Runs inside the caller's `for update` tx.
 async fn record_failed_attempt(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: i64,
+    sid: &str,
     failed_attempts: i32,
 ) -> Result<PasscodeVerifyOutcome, AuthError> {
     let new_attempts = failed_attempts + 1;
@@ -741,6 +738,11 @@ async fn record_failed_attempt(
         let locked_until = lock::now_ms() + lock::LOCKOUT_MS;
         sqlx::query("update users set lock_failed_attempts = 0, lock_locked_until = $1 where id = $2")
             .bind(locked_until)
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("delete from lock_sessions where sid = $1 and user_id = $2")
+            .bind(sid)
             .bind(user_id)
             .execute(&mut **tx)
             .await?;

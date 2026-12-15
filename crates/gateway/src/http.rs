@@ -999,28 +999,38 @@ fn passcode_outcome_json(outcome: chat_auth::PasscodeVerifyOutcome) -> serde_jso
     }
 }
 
+/// Every handler that checks a PIN or password answers through here: on
+/// `ForceLogout` the session row is already gone (deleted in the same
+/// transaction as the failed attempt), and this also tells that session's
+/// open sockets to close now rather than at their next re-check.
+async fn lock_outcome_response(
+    state: &AppState,
+    user_id: i64,
+    sid: Option<&str>,
+    outcome: chat_auth::PasscodeVerifyOutcome,
+) -> Response {
+    if matches!(outcome, chat_auth::PasscodeVerifyOutcome::ForceLogout)
+        && let Some(sid) = sid
+    {
+        crate::ws::publish_session_locked(state, user_id, sid).await;
+    }
+    (StatusCode::OK, Json(passcode_outcome_json(outcome))).into_response()
+}
+
+/// Needs a live device session (401 for a sid-less token or a session
+/// row that's gone): the session is unlocked on success, so turning the
+/// lock on here never locks this device on the spot.
 pub async fn setup_lock(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<SetupLockBody>) -> Response {
-    let claims = match bearer_claims(&headers, &state.auth) {
-        Ok(claims) => claims,
+    let (user_id, sid) = match bearer_session(&headers, &state.auth) {
+        Ok(session) => session,
         Err(status) => return status.into_response(),
     };
-    let user_id = claims.user_id;
     match state
         .auth
-        .setup_passcode(user_id, &body.passcode, body.current_passcode.as_deref())
+        .setup_passcode(user_id, &sid, &body.passcode, body.current_passcode.as_deref())
         .await
     {
-        Ok(outcome) => {
-            // The user just typed the PIN on this device: turning the lock
-            // on (or changing the PIN) must not lock them out on the spot.
-            if matches!(outcome, chat_auth::PasscodeVerifyOutcome::Ok)
-                && let Some(sid) = claims.sid.as_deref()
-                && state.auth.unlock_session(user_id, sid).await.is_err()
-            {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-            (StatusCode::OK, Json(passcode_outcome_json(outcome))).into_response()
-        }
+        Ok(outcome) => lock_outcome_response(&state, user_id, Some(&sid), outcome).await,
         Err(err) => auth_error_response(err),
     }
 }
@@ -1038,8 +1048,8 @@ pub async fn verify_lock(State(state): State<Arc<AppState>>, headers: HeaderMap,
         Ok(session) => session,
         Err(status) => return status.into_response(),
     };
-    match state.auth.unlock_with_passcode(user_id, &sid, &body.passcode).await {
-        Ok(outcome) => (StatusCode::OK, Json(passcode_outcome_json(outcome))).into_response(),
+    match state.auth.verify_passcode(user_id, &sid, &body.passcode).await {
+        Ok(outcome) => lock_outcome_response(&state, user_id, Some(&sid), outcome).await,
         Err(err) => auth_error_response(err),
     }
 }
@@ -1051,7 +1061,10 @@ pub async fn lock_session(State(state): State<Arc<AppState>>, headers: HeaderMap
         Err(status) => return status.into_response(),
     };
     match state.auth.lock_session(user_id, &sid).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            crate::ws::publish_session_locked(&state, user_id, &sid).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => StatusCode::UNAUTHORIZED.into_response(),
         Err(err) => auth_error_response(err),
     }
@@ -1100,18 +1113,18 @@ pub async fn reset_lock_with_password(
             Json(serde_json::json!({ "ok": false, "reason": "wrong_credentials", "attempts_remaining": attempts_remaining })),
         )
             .into_response(),
-        Ok(outcome) => (StatusCode::OK, Json(passcode_outcome_json(outcome))).into_response(),
+        Ok(outcome) => lock_outcome_response(&state, user_id, Some(&sid), outcome).await,
         Err(err) => auth_error_response(err),
     }
 }
 
 pub async fn disable_lock(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<PasscodeBody>) -> Response {
-    let user_id = match bearer_user(&headers, &state.auth) {
-        Ok(id) => id,
+    let (user_id, sid) = match bearer_session(&headers, &state.auth) {
+        Ok(session) => session,
         Err(status) => return status.into_response(),
     };
-    match state.auth.disable_passcode(user_id, &body.passcode).await {
-        Ok(outcome) => (StatusCode::OK, Json(passcode_outcome_json(outcome))).into_response(),
+    match state.auth.disable_passcode(user_id, &sid, &body.passcode).await {
+        Ok(outcome) => lock_outcome_response(&state, user_id, Some(&sid), outcome).await,
         Err(err) => auth_error_response(err),
     }
 }
@@ -1134,16 +1147,17 @@ pub struct ConfirmRecoveryBody {
 }
 
 pub async fn set_email(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<SetEmailBody>) -> Response {
-    let user_id = match bearer_user(&headers, &state.auth) {
-        Ok(id) => id,
+    let claims = match bearer_claims(&headers, &state.auth) {
+        Ok(claims) => claims,
         Err(status) => return status.into_response(),
     };
+    let sid = claims.sid.as_deref();
     match state
         .auth
-        .set_email(user_id, Some(body.email.as_str()), body.current_passcode.as_deref())
+        .set_email(claims.user_id, sid, Some(body.email.as_str()), body.current_passcode.as_deref())
         .await
     {
-        Ok(outcome) => (StatusCode::OK, Json(passcode_outcome_json(outcome))).into_response(),
+        Ok(outcome) => lock_outcome_response(&state, claims.user_id, sid, outcome).await,
         Err(err) => auth_error_response(err),
     }
 }

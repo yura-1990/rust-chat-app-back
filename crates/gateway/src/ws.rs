@@ -8,7 +8,7 @@ use axum::response::IntoResponse;
 use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 
 use chat_proto::chat::v1::envelope::Payload;
 use chat_proto::chat::v1::{
@@ -25,16 +25,40 @@ pub async fn upgrade(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -
 }
 
 /// App Lock v2: close code sent when the device session is locked (at
-/// hello or by the periodic re-check). 4000-4999 is the app-private range.
+/// hello, on a lock/force-logout notification, or by a re-check).
+/// 4000-4999 is the app-private range.
 pub const CLOSE_LOCKED: u16 = 4423;
-/// How often an open socket re-checks its device session's lock state.
-const LOCK_RECHECK: Duration = Duration::from_secs(15);
+/// Idle expiry (no heartbeat) has no event to push, so an open socket also
+/// re-checks on this timer. Explicit locks and force-logouts arrive at once
+/// over NATS (`publish_session_locked`).
+const LOCK_RECHECK: Duration = Duration::from_secs(5);
+/// How stale the per-frame lock check may be.
+const LOCK_CACHE_TTL: Duration = Duration::from_secs(1);
 
 fn locked_close_frame() -> Message {
     Message::Close(Some(CloseFrame {
         code: CLOSE_LOCKED,
         reason: "locked".into(),
     }))
+}
+
+/// Resolves once the gate flips to locked (or its sender is gone). Drops
+/// the watch borrow before returning so the future stays `Send`.
+async fn wait_locked(locked_rx: &mut watch::Receiver<bool>) {
+    let _ = locked_rx.wait_for(|locked| *locked).await.map(|_| ());
+}
+
+fn session_lock_subject(user_id: i64) -> String {
+    format!("user.{user_id}.lock")
+}
+
+/// Tells the sockets of one device session (`sid`) to close now: sent on
+/// `/security/lock/lock` and on every `ForceLogout`.
+pub(crate) async fn publish_session_locked(state: &AppState, user_id: i64, sid: &str) {
+    let subject = session_lock_subject(user_id);
+    if let Err(err) = state.nats.publish(subject.clone(), sid.to_string().into()).await {
+        tracing::warn!(?err, %subject, "failed to notify sockets of session lock");
+    }
 }
 
 /// Same rule as the HTTP lock guard: with the lock on, the session must
@@ -49,67 +73,146 @@ async fn session_locked(state: &AppState, user_id: i64, sid: Option<&str>) -> bo
     }
 }
 
+/// One socket's view of its device session's lock state. Once locked it
+/// stays locked (the socket is closing); `locked` is a watch so both the
+/// reader loop and the writer task wake up on it.
+struct LockGate {
+    state: Arc<AppState>,
+    user_id: i64,
+    sid: Option<String>,
+    locked: watch::Sender<bool>,
+    last_check: Mutex<Option<tokio::time::Instant>>,
+}
+
+impl LockGate {
+    fn mark_locked(&self) {
+        self.locked.send_replace(true);
+    }
+
+    /// Cached for `LOCK_CACHE_TTL`, so checking before every inbound op and
+    /// every outbound frame costs at most one query per second.
+    async fn is_locked(&self) -> bool {
+        if *self.locked.borrow() {
+            return true;
+        }
+        let mut last_check = self.last_check.lock().await;
+        if let Some(at) = *last_check
+            && at.elapsed() < LOCK_CACHE_TTL
+        {
+            return *self.locked.borrow();
+        }
+        let locked = session_locked(&self.state, self.user_id, self.sid.as_deref()).await;
+        *last_check = Some(tokio::time::Instant::now());
+        if locked {
+            self.mark_locked();
+        }
+        locked
+    }
+}
+
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let (mut sink, mut stream) = socket.split();
 
     let Some((user_id, sid)) = authenticate(&mut stream, &state).await else {
         return;
     };
-    if session_locked(&state, user_id, sid.as_deref()).await {
+    let (locked_tx, mut locked_rx) = watch::channel(false);
+    let gate = Arc::new(LockGate {
+        state: state.clone(),
+        user_id,
+        sid: sid.clone(),
+        locked: locked_tx,
+        last_check: Mutex::new(None),
+    });
+
+    // Subscribe before the first check so a lock landing in between isn't
+    // missed.
+    let lock_listener = match (&sid, state.nats.subscribe(session_lock_subject(user_id)).await) {
+        (Some(sid), Ok(mut subscriber)) => {
+            let gate = gate.clone();
+            let sid = sid.clone();
+            Some(tokio::spawn(async move {
+                while let Some(message) = subscriber.next().await {
+                    if message.payload.as_ref() == sid.as_bytes() {
+                        gate.mark_locked();
+                        break;
+                    }
+                }
+            }))
+        }
+        (_, Err(err)) => {
+            tracing::warn!(?err, user_id, "failed to subscribe to session lock notifications");
+            None
+        }
+        (None, Ok(_)) => None,
+    };
+
+    if gate.is_locked().await {
         tracing::info!(user_id, "hello refused: device session locked");
         let _ = sink.send(locked_close_frame()).await;
+        if let Some(handle) = lock_listener {
+            handle.abort();
+        }
         return;
     }
     tracing::info!(user_id, "client authenticated");
 
     // Every outgoing frame — the hello ack, heartbeat acks, errors, and
     // fanned-out messages from NATS — funnels through this channel into a
-    // single task that owns the socket's write half. `close_rx` lets the
-    // lock re-check send a close frame through that same owner.
+    // single task that owns the socket's write half. It checks the lock
+    // gate before every frame and sends the 4423 close as soon as the
+    // session locks, so nothing reaches a locked device.
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
-    let (close_tx, mut close_rx) = oneshot::channel::<Message>();
-    let writer = tokio::spawn(async move {
-        let mut sink = sink;
-        loop {
-            tokio::select! {
-                bytes = rx.recv() => {
-                    let Some(bytes) = bytes else { break };
-                    if sink.send(Message::Binary(bytes.into())).await.is_err() {
+    let writer = {
+        let gate = gate.clone();
+        let mut locked_rx = gate.locked.subscribe();
+        tokio::spawn(async move {
+            let mut sink = sink;
+            loop {
+                tokio::select! {
+                    bytes = rx.recv() => {
+                        let Some(bytes) = bytes else { break };
+                        if gate.is_locked().await {
+                            let _ = sink.send(locked_close_frame()).await;
+                            break;
+                        }
+                        if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = wait_locked(&mut locked_rx) => {
+                        let _ = sink.send(locked_close_frame()).await;
                         break;
                     }
                 }
-                frame = &mut close_rx => {
-                    if let Ok(frame) = frame {
-                        let _ = sink.send(frame).await;
-                    }
-                    break;
-                }
             }
-        }
-    });
+        })
+    };
 
     if send_direct(&tx, &hello_ack_envelope()).await.is_err() {
         writer.abort();
+        if let Some(handle) = lock_listener {
+            handle.abort();
+        }
         return;
     }
 
     let subscriptions = subscribe_to_memberships(&state, user_id, tx.clone()).await;
+    if let Some(handle) = lock_listener {
+        subscriptions.handles.lock().await.push(handle);
+    }
 
     let mut lock_check = tokio::time::interval_at(tokio::time::Instant::now() + LOCK_RECHECK, LOCK_RECHECK);
-    let mut close_tx = Some(close_tx);
     loop {
         let msg = tokio::select! {
             msg = stream.next() => msg,
             _ = lock_check.tick() => {
-                if session_locked(&state, user_id, sid.as_deref()).await {
-                    tracing::info!(user_id, "device session locked; closing socket");
-                    if let Some(close_tx) = close_tx.take() {
-                        let _ = close_tx.send(locked_close_frame());
-                    }
+                if gate.is_locked().await {
                     break;
                 }
                 continue;
             }
+            _ = wait_locked(&mut locked_rx) => break,
         };
         let Some(Ok(msg)) = msg else { break };
         let data = match msg {
@@ -122,6 +225,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             let _ = send_direct(&tx, &error_envelope(400, "could not decode envelope")).await;
             continue;
         };
+        // No op (send/edit/delete/typing/calls) from a locked session.
+        if gate.is_locked().await {
+            break;
+        }
 
         match envelope.payload {
             Some(Payload::Heartbeat(_)) => {
@@ -234,8 +341,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     for handle in subscriptions.handles.lock().await.drain(..) {
         handle.abort();
     }
-    if close_tx.is_none() {
-        // Give the writer a moment to flush the lock close frame.
+    if *gate.locked.borrow() {
+        // The writer is sending the 4423 close; give it a moment to flush.
         let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     } else {
         writer.abort();
