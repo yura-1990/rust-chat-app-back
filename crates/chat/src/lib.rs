@@ -274,6 +274,46 @@ impl ChatService {
         Ok((message, created))
     }
 
+    /// Like `post_notification`, but the message is an actionable notice
+    /// tied to device session `sid` (`session_notices`, status 'pending').
+    pub async fn post_session_notice(
+        &self,
+        user_id: i64,
+        text: String,
+        sid: &str,
+        kind: &str,
+    ) -> Result<(Message, bool), ChatError> {
+        let (message, created) = self.post_notification(user_id, text).await?;
+        sqlx::query(
+            "insert into session_notices (message_id, user_id, sid, kind, status, created_at_ms)
+             values ($1, $2, $3, $4, 'pending', $5)",
+        )
+        .bind(message.id)
+        .bind(user_id)
+        .bind(sid)
+        .bind(kind)
+        .bind(message.created_at_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok((message, created))
+    }
+
+    /// `(message_id, kind, sid, status)` for those of `message_ids` that are
+    /// this user's session notices.
+    pub async fn session_notices_for(
+        &self,
+        user_id: i64,
+        message_ids: &[i64],
+    ) -> Result<Vec<(i64, String, String, String)>, ChatError> {
+        Ok(sqlx::query_as(
+            "select message_id, kind, sid, status from session_notices where user_id = $1 and message_id = any($2)",
+        )
+        .bind(user_id)
+        .bind(message_ids)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// Creates a new group chat: the creator becomes `role = 'owner'`,
     /// everyone else in `member_ids` joins as a plain `'member'`. Unlike
     /// direct chats, there's no reuse-detection — creating a group always

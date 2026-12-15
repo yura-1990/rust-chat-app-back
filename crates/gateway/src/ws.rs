@@ -28,6 +28,9 @@ pub async fn upgrade(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -
 /// hello, on a lock/force-logout notification, or by a re-check).
 /// 4000-4999 is the app-private range.
 pub const CLOSE_LOCKED: u16 = 4423;
+/// Close code when the device session no longer exists: terminated from
+/// another device ("Terminate" on a New-login notice) or otherwise gone.
+pub const CLOSE_TERMINATED: u16 = 4401;
 /// Idle expiry (no heartbeat) has no event to push, so an open socket also
 /// re-checks on this timer. Explicit locks and force-logouts arrive at once
 /// over NATS (`publish_session_locked`).
@@ -35,10 +38,11 @@ const LOCK_RECHECK: Duration = Duration::from_secs(5);
 /// How stale the per-frame lock check may be.
 const LOCK_CACHE_TTL: Duration = Duration::from_secs(1);
 
-fn locked_close_frame() -> Message {
+fn close_frame(code: u16) -> Message {
+    let reason = if code == CLOSE_TERMINATED { "terminated" } else { "locked" };
     Message::Close(Some(CloseFrame {
-        code: CLOSE_LOCKED,
-        reason: "locked".into(),
+        code,
+        reason: reason.into(),
     }))
 }
 
@@ -52,23 +56,48 @@ fn session_lock_subject(user_id: i64) -> String {
     format!("user.{user_id}.lock")
 }
 
-/// Tells the sockets of one device session (`sid`) to close now: sent on
-/// `/security/lock/lock` and on every `ForceLogout`.
+const TERMINATED_SUFFIX: &str = ":terminated";
+
+/// Tells the sockets of one device session (`sid`) to close now with 4423:
+/// sent on `/security/lock/lock` and on every `ForceLogout`.
 pub(crate) async fn publish_session_locked(state: &AppState, user_id: i64, sid: &str) {
+    publish_session_close(state, user_id, sid.to_string()).await;
+}
+
+/// Same, with 4401: the session was terminated from another device.
+pub(crate) async fn publish_session_terminated(state: &AppState, user_id: i64, sid: &str) {
+    publish_session_close(state, user_id, format!("{sid}{TERMINATED_SUFFIX}")).await;
+}
+
+async fn publish_session_close(state: &AppState, user_id: i64, payload: String) {
     let subject = session_lock_subject(user_id);
-    if let Err(err) = state.nats.publish(subject.clone(), sid.to_string().into()).await {
+    if let Err(err) = state.nats.publish(subject.clone(), payload.into()).await {
         tracing::warn!(?err, %subject, "failed to notify sockets of session lock");
     }
 }
 
-/// Same rule as the HTTP lock guard: with the lock on, the session must
-/// have a `sid` and be unlocked. Fails closed on a DB error.
-async fn session_locked(state: &AppState, user_id: i64, sid: Option<&str>) -> bool {
+/// The close code a `user.<id>.lock` payload means for the socket of `sid`.
+fn close_code_for(payload: &[u8], sid: &str) -> Option<u16> {
+    if payload == sid.as_bytes() {
+        Some(CLOSE_LOCKED)
+    } else if payload.strip_suffix(TERMINATED_SUFFIX.as_bytes()) == Some(sid.as_bytes()) {
+        Some(CLOSE_TERMINATED)
+    } else {
+        None
+    }
+}
+
+/// Same rule as the HTTP lock guard: a token whose session row is gone is
+/// dead (4401), lock or no lock; with the lock on, the session must have a
+/// `sid` and be unlocked (4423). Fails closed (4423) on a DB error.
+async fn session_close_code(state: &AppState, user_id: i64, sid: Option<&str>) -> Option<u16> {
     match state.auth.lock_state(user_id, sid).await {
-        Ok(lock) => lock.is_some_and(|lock| lock.is_locked()),
+        Ok(Some(lock)) if sid.is_some() && !lock.session_exists => Some(CLOSE_TERMINATED),
+        Ok(Some(lock)) if lock.is_locked() => Some(CLOSE_LOCKED),
+        Ok(_) => None,
         Err(err) => {
             tracing::warn!(?err, user_id, "app lock lookup failed; closing socket");
-            true
+            Some(CLOSE_LOCKED)
         }
     }
 }
@@ -81,12 +110,21 @@ struct LockGate {
     user_id: i64,
     sid: Option<String>,
     locked: watch::Sender<bool>,
+    /// Close code to send once `locked` flips (first reason wins).
+    close_code: std::sync::atomic::AtomicU16,
     last_check: Mutex<Option<tokio::time::Instant>>,
 }
 
 impl LockGate {
-    fn mark_locked(&self) {
+    fn mark_locked(&self, code: u16) {
+        if !*self.locked.borrow() {
+            self.close_code.store(code, std::sync::atomic::Ordering::SeqCst);
+        }
         self.locked.send_replace(true);
+    }
+
+    fn close_frame(&self) -> Message {
+        close_frame(self.close_code.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// Cached for `LOCK_CACHE_TTL`, so checking before every inbound op and
@@ -101,12 +139,12 @@ impl LockGate {
         {
             return *self.locked.borrow();
         }
-        let locked = session_locked(&self.state, self.user_id, self.sid.as_deref()).await;
+        let code = session_close_code(&self.state, self.user_id, self.sid.as_deref()).await;
         *last_check = Some(tokio::time::Instant::now());
-        if locked {
-            self.mark_locked();
+        if let Some(code) = code {
+            self.mark_locked(code);
         }
-        locked
+        code.is_some()
     }
 }
 
@@ -122,6 +160,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
         user_id,
         sid: sid.clone(),
         locked: locked_tx,
+        close_code: std::sync::atomic::AtomicU16::new(CLOSE_LOCKED),
         last_check: Mutex::new(None),
     });
 
@@ -133,8 +172,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             let sid = sid.clone();
             Some(tokio::spawn(async move {
                 while let Some(message) = subscriber.next().await {
-                    if message.payload.as_ref() == sid.as_bytes() {
-                        gate.mark_locked();
+                    if let Some(code) = close_code_for(message.payload.as_ref(), &sid) {
+                        gate.mark_locked(code);
                         break;
                     }
                 }
@@ -149,7 +188,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 
     if gate.is_locked().await {
         tracing::info!(user_id, "hello refused: device session locked");
-        let _ = sink.send(locked_close_frame()).await;
+        let _ = sink.send(gate.close_frame()).await;
         if let Some(handle) = lock_listener {
             handle.abort();
         }
@@ -173,7 +212,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     bytes = rx.recv() => {
                         let Some(bytes) = bytes else { break };
                         if gate.is_locked().await {
-                            let _ = sink.send(locked_close_frame()).await;
+                            let _ = sink.send(gate.close_frame()).await;
                             break;
                         }
                         if sink.send(Message::Binary(bytes.into())).await.is_err() {
@@ -181,7 +220,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                         }
                     }
                     _ = wait_locked(&mut locked_rx) => {
-                        let _ = sink.send(locked_close_frame()).await;
+                        let _ = sink.send(gate.close_frame()).await;
                         break;
                     }
                 }
@@ -838,6 +877,19 @@ async fn send_direct(tx: &mpsc::Sender<Vec<u8>>, envelope: &Envelope) -> Result<
 
 fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64
+}
+
+#[cfg(test)]
+mod close_code_tests {
+    use super::*;
+
+    #[test]
+    fn payloads_map_to_close_codes() {
+        assert_eq!(close_code_for(b"abc", "abc"), Some(CLOSE_LOCKED));
+        assert_eq!(close_code_for(b"abc:terminated", "abc"), Some(CLOSE_TERMINATED));
+        assert_eq!(close_code_for(b"abd", "abc"), None);
+        assert_eq!(close_code_for(b"abd:terminated", "abc"), None);
+    }
 }
 
 #[cfg(test)]

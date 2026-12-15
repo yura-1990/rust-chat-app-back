@@ -33,19 +33,29 @@ pub fn is_lock_exempt(method: &Method, path: &str) -> bool {
         || path.starts_with("/security/lock/recovery/")
 }
 
+/// Routes the guard never looks up: no session to check (login, health,
+/// email recovery) or a check of their own (`/ws`).
+pub fn is_public(path: &str) -> bool {
+    matches!(path, "/health" | "/ws") || path.starts_with("/auth/") || path.starts_with("/security/lock/recovery/")
+}
+
 /// What the guard does with a request, given the facts it looked up.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
     Pass,
-    /// 401: a pre-v2 token (no `sid`) while the lock is on — the client
-    /// must log in again to get a token with a device session.
+    /// 401: the token's device session is gone (terminated or
+    /// force-logged-out), on any route; or a pre-v2 token (no `sid`) while
+    /// the lock is on — either way the client must log in again.
     Unauthorized,
     /// 423 Locked, empty body.
     Locked,
 }
 
-pub fn verdict(lock_enabled: bool, has_sid: bool, session_unlocked: bool) -> Verdict {
-    if !lock_enabled {
+/// `lock_exempt`: the route is on the lock allowlist (`is_lock_exempt`).
+pub fn verdict(lock_exempt: bool, lock_enabled: bool, has_sid: bool, session_exists: bool, session_unlocked: bool) -> Verdict {
+    if has_sid && !session_exists {
+        Verdict::Unauthorized
+    } else if lock_exempt || !lock_enabled {
         Verdict::Pass
     } else if !has_sid {
         Verdict::Unauthorized
@@ -57,9 +67,10 @@ pub fn verdict(lock_enabled: bool, has_sid: bool, session_unlocked: bool) -> Ver
 }
 
 pub async fn enforce(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
-    if is_lock_exempt(request.method(), request.uri().path()) {
+    if is_public(request.uri().path()) {
         return next.run(request).await;
     }
+    let lock_exempt = is_lock_exempt(request.method(), request.uri().path());
     // No Bearer (signed media URLs, CORS preflight) or a bad token: pass
     // through, the handler answers exactly as it did before v2.
     let Some(token) = request
@@ -83,7 +94,13 @@ pub async fn enforce(State(state): State<Arc<AppState>>, request: Request, next:
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    match verdict(lock.lock_enabled, claims.sid.is_some(), lock.session_unlocked) {
+    match verdict(
+        lock_exempt,
+        lock.lock_enabled,
+        claims.sid.is_some(),
+        lock.session_exists,
+        lock.session_unlocked,
+    ) {
         Verdict::Pass => next.run(request).await,
         Verdict::Unauthorized => StatusCode::UNAUTHORIZED.into_response(),
         Verdict::Locked => StatusCode::LOCKED.into_response(),
@@ -135,12 +152,31 @@ mod tests {
     }
 
     #[test]
+    fn public_paths() {
+        for path in ["/health", "/ws", "/auth/login", "/security/lock/recovery/confirm"] {
+            assert!(is_public(path), "{path}");
+        }
+        for path in ["/me", "/security/lock/verify", "/chats", "/security/sessions/x/terminate"] {
+            assert!(!is_public(path), "{path}");
+        }
+    }
+
+    #[test]
     fn verdicts() {
-        assert_eq!(verdict(false, false, false), Verdict::Pass);
-        assert_eq!(verdict(false, true, false), Verdict::Pass);
-        assert_eq!(verdict(true, false, false), Verdict::Unauthorized);
-        assert_eq!(verdict(true, false, true), Verdict::Unauthorized);
-        assert_eq!(verdict(true, true, false), Verdict::Locked);
-        assert_eq!(verdict(true, true, true), Verdict::Pass);
+        // (exempt, lock_enabled, has_sid, exists, unlocked)
+        // A dead session is 401 everywhere, lock on or off, exempt or not.
+        assert_eq!(verdict(false, false, true, false, false), Verdict::Unauthorized);
+        assert_eq!(verdict(true, false, true, false, false), Verdict::Unauthorized);
+        assert_eq!(verdict(true, true, true, false, false), Verdict::Unauthorized);
+        // Lock off: live or sid-less tokens pass.
+        assert_eq!(verdict(false, false, false, false, false), Verdict::Pass);
+        assert_eq!(verdict(false, false, true, true, false), Verdict::Pass);
+        // Lock on.
+        assert_eq!(verdict(false, true, false, false, false), Verdict::Unauthorized);
+        assert_eq!(verdict(false, true, true, true, false), Verdict::Locked);
+        assert_eq!(verdict(false, true, true, true, true), Verdict::Pass);
+        // Allowlisted routes pass a locked or sid-less session.
+        assert_eq!(verdict(true, true, true, true, false), Verdict::Pass);
+        assert_eq!(verdict(true, true, false, false, false), Verdict::Pass);
     }
 }

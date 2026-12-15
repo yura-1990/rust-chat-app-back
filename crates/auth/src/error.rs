@@ -36,6 +36,8 @@ pub enum AuthError {
     InvalidIdleSeconds,
     #[error("kind must be 1-64 characters with no control characters")]
     InvalidTamperKind,
+    #[error("no such session")]
+    SessionNotFound,
     #[error("device session is no longer valid; log in again")]
     SessionInvalid,
 }

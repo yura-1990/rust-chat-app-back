@@ -135,6 +135,28 @@ pub fn tamper_text(kind: &str, meta: &RequestMeta, now_ms: i64) -> String {
     )
 }
 
+pub fn new_login_text(meta: &RequestMeta, now_ms: i64) -> String {
+    format!(
+        "🔐 New login: {} (IP {}) at {}.",
+        device_summary(meta.user_agent.as_deref()),
+        meta.ip_text(),
+        iso_utc(now_ms)
+    )
+}
+
+/// Like `post`, but an actionable notice tied to device session `sid`.
+pub async fn post_session_notice(state: &Arc<AppState>, user_id: i64, text: String, sid: &str, kind: &str) {
+    match state.chat.post_session_notice(user_id, text, sid, kind).await {
+        Ok((message, created)) => {
+            if created {
+                crate::http::notify_new_chat(state, message.chat_id, &[user_id]).await;
+            }
+            crate::http::broadcast_system_message(state, message).await;
+        }
+        Err(err) => tracing::warn!(?err, user_id, "failed to post session notice"),
+    }
+}
+
 /// Posts `text` from the system user into the user's Notifications chat
 /// and delivers it live. Best-effort: a failure is logged, never surfaced
 /// to the request that triggered it.
@@ -181,6 +203,15 @@ mod tests {
         assert_eq!(device_summary(Some(chrome_android)), "Chrome on Android");
         assert_eq!(device_summary(Some("curl/8.0")), "an unknown browser");
         assert_eq!(device_summary(None), "an unknown device");
+    }
+
+    #[test]
+    fn new_login_text_shape() {
+        let meta = RequestMeta {
+            ip: Some("127.0.0.1".parse().unwrap()),
+            user_agent: Some("Mozilla/5.0 (Macintosh; Intel Mac OS X 14.0; rv:120.0) Gecko/20100101 Firefox/120.0".into()),
+        };
+        assert_eq!(new_login_text(&meta, 0), "🔐 New login: Firefox on macOS (IP 127.0.0.1) at 1970-01-01T00:00:00Z.");
     }
 
     #[test]

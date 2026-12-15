@@ -20,6 +20,10 @@ pub struct Claims {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LockState {
     pub lock_enabled: bool,
+    /// The token's `sid` has a `lock_sessions` row. False for a sid-less
+    /// token, and for a session that was terminated or force-logged-out —
+    /// such a token is dead regardless of `lock_enabled`.
+    pub session_exists: bool,
     pub session_unlocked: bool,
 }
 
@@ -98,7 +102,9 @@ impl AuthService {
         Ok((user_id, token))
     }
 
-    pub async fn login(&self, username: &str, password: &str) -> Result<(i64, String), AuthError> {
+    /// Returns `(user_id, token, sid)` — the new device session's id, so
+    /// the caller can post the "New login" notice for it.
+    pub async fn login(&self, username: &str, password: &str) -> Result<(i64, String, String), AuthError> {
         let row: Option<(i64, String)> =
             sqlx::query_as("select id, password_hash from users where username = $1 and not is_system")
                 .bind(username)
@@ -109,7 +115,96 @@ impl AuthService {
 
         let sid = self.create_session(user_id).await?;
         let token = jwt::issue(&self.jwt_secret, user_id, username, Some(&sid))?;
-        Ok((user_id, token))
+        Ok((user_id, token, sid))
+    }
+
+    /// "It's me" on a New-login notice. `Err(SessionNotFound)` if this user
+    /// has no notice for `sid`; a notice already terminated stays so.
+    pub async fn confirm_session_notice(&self, user_id: i64, sid: &str) -> Result<(), AuthError> {
+        let (exists,): (bool,) =
+            sqlx::query_as("select exists(select 1 from session_notices where user_id = $1 and sid = $2)")
+                .bind(user_id)
+                .bind(sid)
+                .fetch_one(&self.pool)
+                .await?;
+        if !exists {
+            return Err(AuthError::SessionNotFound);
+        }
+        sqlx::query("update session_notices set status = 'confirmed' where user_id = $1 and sid = $2 and status = 'pending'")
+            .bind(user_id)
+            .bind(sid)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// "Terminate" on a New-login notice: ends another (or this) device
+    /// session of the caller after re-checking the account password.
+    /// `target_sid` must be one of the user's sessions or notices
+    /// (`Err(SessionNotFound)` first, counter untouched). The password
+    /// check shares `lock_failed_attempts` with the PIN and reset-with-
+    /// password: 3 misses force-log-out the *caller* (`ForceLogout`), and a
+    /// running lockout answers `LockedOut`. Success deletes the target's
+    /// session row and marks its notices terminated.
+    pub async fn terminate_session(
+        &self,
+        user_id: i64,
+        caller_sid: &str,
+        target_sid: &str,
+        password: &str,
+    ) -> Result<PasscodeVerifyOutcome, AuthError> {
+        let (owned,): (bool,) = sqlx::query_as(
+            "select exists(select 1 from lock_sessions where sid = $1 and user_id = $2)
+                 or exists(select 1 from session_notices where sid = $1 and user_id = $2)",
+        )
+        .bind(target_sid)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?;
+        if !owned {
+            return Err(AuthError::SessionNotFound);
+        }
+
+        let mut tx = self.pool.begin().await?;
+        let row: Option<(String, i32, Option<i64>)> = sqlx::query_as(
+            "select password_hash, lock_failed_attempts, lock_locked_until from users where id = $1 for update",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((password_hash, failed_attempts, locked_until)) = row else {
+            return Err(AuthError::InvalidToken);
+        };
+        lock_live_session(&mut tx, user_id, caller_sid).await?;
+
+        if let Some(ms) = locked_until
+            && ms > lock::now_ms()
+        {
+            return Ok(PasscodeVerifyOutcome::LockedOut { retry_after_ms: ms - lock::now_ms() });
+        }
+
+        if password::verify(password, &password_hash).is_err() {
+            let outcome = record_failed_attempt(&mut tx, user_id, caller_sid, failed_attempts).await?;
+            tx.commit().await?;
+            return Ok(outcome);
+        }
+
+        sqlx::query("update users set lock_failed_attempts = 0, lock_locked_until = null where id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("delete from lock_sessions where sid = $1 and user_id = $2")
+            .bind(target_sid)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("update session_notices set status = 'terminated' where sid = $1 and user_id = $2")
+            .bind(target_sid)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(PasscodeVerifyOutcome::Ok)
     }
 
     /// New device session for a fresh login/register, unlocked for
@@ -137,8 +232,8 @@ impl AuthService {
     /// One indexed query (users pk + lock_sessions pk). `None` if the user
     /// row is gone. A missing or foreign `sid` counts as not unlocked.
     pub async fn lock_state(&self, user_id: i64, sid: Option<&str>) -> Result<Option<LockState>, AuthError> {
-        let row: Option<(bool, bool)> = sqlx::query_as(
-            "select u.lock_enabled, coalesce(s.unlocked_until_ms > $3, false)
+        let row: Option<(bool, bool, bool)> = sqlx::query_as(
+            "select u.lock_enabled, s.sid is not null, coalesce(s.unlocked_until_ms > $3, false)
              from users u
              left join lock_sessions s on s.sid = $2 and s.user_id = u.id
              where u.id = $1",
@@ -148,8 +243,9 @@ impl AuthService {
         .bind(now_ms())
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(|(lock_enabled, session_unlocked)| LockState {
+        Ok(row.map(|(lock_enabled, session_exists, session_unlocked)| LockState {
             lock_enabled,
+            session_exists,
             session_unlocked,
         }))
     }

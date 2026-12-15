@@ -307,9 +307,9 @@ async fn reset_with_password_shares_counter_with_pin_and_forces_logout() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!({ "ok": false, "reason": "force_logout" }));
 
-    // The device session is gone: still locked, and can't be unlocked.
+    // The device session is gone: the token is dead (401), can't be unlocked.
     assert_eq!(h.unlocked_until(user_id).await, None);
-    assert_eq!(h.get("/chats", &token).await.0, StatusCode::LOCKED);
+    assert_eq!(h.get("/chats", &token).await.0, StatusCode::UNAUTHORIZED);
     let (status, body) = h
         .post(
             "/security/lock/reset-with-password",
@@ -356,7 +356,7 @@ async fn reset_with_password_three_wrong_passwords_force_logout() {
     let (status, body) = h.post("/security/lock/reset-with-password", &token, wrong).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!({ "ok": false, "reason": "force_logout" }));
-    assert_eq!(h.get("/chats", &token).await.0, StatusCode::LOCKED);
+    assert_eq!(h.get("/chats", &token).await.0, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -468,8 +468,8 @@ async fn three_wrong_pins_via_disable_end_the_session() {
     let (status, body) = h.post("/security/lock/disable", &token, json!({ "passcode": "0000" })).await;
     assert_eq!((status, body), (StatusCode::OK, json!({ "ok": false, "reason": "force_logout" })));
     assert_eq!(h.unlocked_until(user_id).await, None, "session row deleted");
-    assert_eq!(h.get("/chats", &token).await.0, StatusCode::LOCKED);
-    assert_eq!(h.post("/security/lock/heartbeat", &token, json!({})).await.0, StatusCode::LOCKED);
+    assert_eq!(h.get("/chats", &token).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(h.post("/security/lock/heartbeat", &token, json!({})).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(h.post("/security/lock/lock", &token, json!({})).await.0, StatusCode::UNAUTHORIZED);
 }
 
@@ -495,7 +495,7 @@ async fn three_wrong_pins_via_setup_and_email_end_the_session() {
         .await;
     assert_eq!(body, json!({ "ok": false, "reason": "force_logout" }));
     assert_eq!(h.unlocked_until(user_id).await, None, "session row deleted");
-    assert_eq!(h.get("/chats", &token).await.0, StatusCode::LOCKED);
+    assert_eq!(h.get("/chats", &token).await.0, StatusCode::UNAUTHORIZED);
 }
 
 // --- Fix round: M3 — a dead session is not a PIN/password oracle ----------
@@ -539,7 +539,12 @@ async fn setup_refused_without_live_session() {
     set_session_until(&h.pool, user_id, None).await;
     let (status, _) = h.post("/security/lock/setup", &token, json!({ "passcode": "1234" })).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "session row gone");
-    assert_eq!(h.get("/me", &token).await.1["lock_enabled"], false);
+    let (enabled,): (bool,) = sqlx::query_as("select lock_enabled from users where id = $1")
+        .bind(user_id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert!(!enabled, "lock stays off");
 }
 
 // --- Fix round: I2 — sockets close as soon as the session locks ----------
@@ -920,6 +925,7 @@ impl Harness {
         chats.as_array().unwrap().iter().find(|c| c["is_notifications"] == true).cloned()
     }
 
+    /// Texts of the security notices (New-login notices excluded).
     async fn notification_texts(&self, token: &str) -> Vec<String> {
         let Some(chat) = self.notifications_chat(token).await else { return Vec::new() };
         let chat_id = chat["chat_id"].as_str().unwrap();
@@ -933,6 +939,7 @@ impl Harness {
                 assert_eq!(m["author_id"], chat_service::SYSTEM_USER_ID.to_string(), "sent by the system user");
                 m["text"].as_str().unwrap().to_string()
             })
+            .filter(|text| !text.starts_with("🔐 New login"))
             .collect()
     }
 }
@@ -1030,9 +1037,10 @@ async fn force_logout_posts_a_security_notice() {
     let text = &texts[0];
     assert!(text.starts_with("⚠️ Someone entered a wrong passcode 3 times on Chrome on Windows (IP 127.0.0.1) at "), "{text}");
     assert!(text.ends_with("Z. That device was signed out. If it wasn't you, change your password."), "{text}");
+    // The security notice plus the "New login" notice of the fresh login.
     let chat = h.notifications_chat(&fresh).await.unwrap();
-    assert_eq!(chat["unread_count"], 1);
-    assert_eq!(chat["last_message"]["text"], text.as_str());
+    assert_eq!(chat["unread_count"], 2);
+    assert!(chat["last_message"]["text"].as_str().unwrap().starts_with("🔐 New login"));
 }
 
 #[tokio::test]
@@ -1066,7 +1074,7 @@ async fn tamper_ends_session_locks_out_and_posts() {
     let (status, _) = h.post_ua("/security/lock/tamper", &token, json!({ "kind": "devtools" })).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(h.unlocked_until(user_id).await, None, "session ended");
-    assert_eq!(h.get("/chats", &token).await.0, StatusCode::LOCKED);
+    assert_eq!(h.get("/chats", &token).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(h.post("/security/lock/tamper", &token, json!({ "kind": "devtools" })).await.0, StatusCode::UNAUTHORIZED);
 
     let fresh = h.login(&username).await;
@@ -1107,7 +1115,7 @@ async fn tamper_reports_capped_at_five_per_hour() {
         let token = h.login(&username).await;
         let (status, _) = h.post("/security/lock/tamper", &token, json!({ "kind": format!("k{i}") })).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        assert_eq!(h.get("/chats", &token).await.0, StatusCode::LOCKED, "session still ended past the cap");
+        assert_eq!(h.get("/chats", &token).await.0, StatusCode::UNAUTHORIZED, "session still ended past the cap (dead session: 401)");
     }
     let token = h.login(&username).await;
     assert_eq!(h.notification_texts(&token).await.len(), 5);
@@ -1147,4 +1155,195 @@ async fn system_user_is_not_loginable_or_findable() {
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+// --- Round 8: new-login notices with Terminate / It's me ------------------
+
+fn sid_of(token: &str) -> String {
+    #[derive(serde::Deserialize)]
+    struct WithSid {
+        sid: String,
+    }
+    let key = jsonwebtoken::DecodingKey::from_secret(JWT_SECRET.as_bytes()).unwrap();
+    jsonwebtoken::decode::<WithSid>(token, &key, &jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256))
+        .unwrap()
+        .claims
+        .sid
+}
+
+impl Harness {
+    async fn login_ua(&self, username: &str) -> String {
+        let response = self
+            .http
+            .post(format!("{}/auth/login", self.base))
+            .header("user-agent", UA)
+            .header("content-type", "application/json")
+            .body(json!({ "username": username, "password": PASSWORD }).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        body["token"].as_str().unwrap().to_string()
+    }
+
+    /// Messages of the caller's Notifications chat, oldest first as served.
+    async fn notification_messages(&self, token: &str) -> Vec<Value> {
+        let Some(chat) = self.notifications_chat(token).await else { return Vec::new() };
+        let chat_id = chat["chat_id"].as_str().unwrap();
+        let (status, messages) = self.get(&format!("/chats/{chat_id}/messages"), token).await;
+        assert_eq!(status, StatusCode::OK);
+        messages.as_array().unwrap().clone()
+    }
+
+    async fn login_notice(&self, token: &str, sid: &str) -> Value {
+        self.notification_messages(token)
+            .await
+            .into_iter()
+            .find(|m| m["notice"]["sid"] == sid)
+            .unwrap_or_else(|| panic!("no login notice for {sid}"))
+    }
+}
+
+#[tokio::test]
+async fn login_posts_pending_notice() {
+    let Some(h) = harness().await else { return };
+    let (username, _, first) = h.register().await;
+    assert!(h.notification_messages(&first).await.is_empty(), "register posts nothing");
+
+    let second = h.login_ua(&username).await;
+    let sid = sid_of(&second);
+    let notice = h.login_notice(&first, &sid).await;
+    let text = notice["text"].as_str().unwrap();
+    assert!(text.starts_with("🔐 New login: Chrome on Windows (IP 127.0.0.1) at "), "{text}");
+    assert!(text.ends_with("Z."), "{text}");
+    assert_eq!(notice["author_id"], "1");
+    assert_eq!(
+        notice["notice"],
+        json!({ "kind": "login", "sid": sid, "status": "pending", "current": false })
+    );
+    // Seen from the new device itself it's the current session.
+    assert_eq!(h.login_notice(&second, &sid).await["notice"]["current"], true);
+    // Normal messages carry no notice.
+    let (_, saved) = h.post("/chats/saved", &first, json!({})).await;
+    let saved_id = saved["chat_id"].as_str().unwrap();
+    let (_, msgs) = h.get(&format!("/chats/{saved_id}/messages"), &first).await;
+    assert!(msgs.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn confirm_marks_notice_and_checks_ownership() {
+    let Some(h) = harness().await else { return };
+    let (username, _, first) = h.register().await;
+    let second = h.login(&username).await;
+    let sid = sid_of(&second);
+
+    let (status, _) = h.post(&format!("/security/sessions/{sid}/confirm"), &first, json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(h.login_notice(&first, &sid).await["notice"]["status"], "confirmed");
+
+    assert_eq!(
+        h.post("/security/sessions/0123456789abcdef0123456789abcdef/confirm", &first, json!({})).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, _, stranger) = h.register().await;
+    assert_eq!(
+        h.post(&format!("/security/sessions/{sid}/confirm"), &stranger, json!({})).await.0,
+        StatusCode::NOT_FOUND,
+        "someone else's sid"
+    );
+}
+
+#[tokio::test]
+async fn terminate_ends_a_lock_off_device_and_closes_its_socket() {
+    let Some(h) = harness().await else { return };
+    let (username, _, first) = h.register().await;
+    let second = h.login(&username).await;
+    let sid = sid_of(&second);
+    let mut socket = ws::hello(&h, &second).await;
+    ws::expect_hello_ack(&mut socket).await;
+
+    let (status, body) = h
+        .post(&format!("/security/sessions/{sid}/terminate"), &first, json!({ "password": PASSWORD }))
+        .await;
+    assert_eq!((status, body), (StatusCode::OK, json!({ "ok": true })));
+
+    // Lock is off, yet the terminated token is dead everywhere.
+    assert_eq!(h.get("/chats", &second).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(h.get("/me", &second).await.0, StatusCode::UNAUTHORIZED);
+    loop {
+        match ws::next_frame(&mut socket, std::time::Duration::from_secs(2)).await {
+            Ok(code) => {
+                assert_eq!(code, crate::ws::CLOSE_TERMINATED);
+                break;
+            }
+            Err(()) => continue,
+        }
+    }
+    // A dead sid can't even open a socket.
+    let mut again = ws::hello(&h, &second).await;
+    assert_eq!(ws::next_frame(&mut again, std::time::Duration::from_secs(5)).await, Ok(crate::ws::CLOSE_TERMINATED));
+
+    assert_eq!(h.login_notice(&first, &sid).await["notice"]["status"], "terminated");
+    assert_eq!(h.get("/chats", &first).await.0, StatusCode::OK, "caller unaffected");
+}
+
+#[tokio::test]
+async fn terminate_wrong_password_three_times_forces_caller_out() {
+    let Some(h) = harness().await else { return };
+    let (username, user_id, first) = h.register().await;
+    let second = h.login(&username).await;
+    let sid = sid_of(&second);
+    let path = format!("/security/sessions/{sid}/terminate");
+
+    for remaining in [2, 1] {
+        let (status, body) = h.post(&path, &first, json!({ "password": "nope-nope" })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "ok": false, "reason": "wrong_password", "attempts_remaining": remaining }));
+    }
+    let (_, body) = h.post_ua(&path, &first, json!({ "password": "nope-nope" })).await;
+    assert_eq!(body, json!({ "ok": false, "reason": "force_logout" }));
+
+    assert_eq!(h.get("/chats", &first).await.0, StatusCode::UNAUTHORIZED, "caller signed out");
+    assert_eq!(h.get("/chats", &second).await.0, StatusCode::OK, "target untouched");
+    assert_eq!(h.login_notice(&second, &sid).await["notice"]["status"], "pending");
+    let texts = h.notification_texts(&second).await;
+    assert!(texts.iter().any(|t| t.starts_with("⚠️ Someone entered a wrong password 3 times on Chrome on Windows")), "{texts:?}");
+    assert!(failed_attempts(&h.pool, user_id).await == 0);
+    // Lockout applies to the next attempt from any session.
+    let (_, body) = h.post(&path, &second, json!({ "password": PASSWORD })).await;
+    assert_eq!(body["reason"], "locked_out");
+}
+
+#[tokio::test]
+async fn terminate_rules() {
+    let Some(h) = harness().await else { return };
+    let (username, user_id, first) = h.register_locked_user().await;
+    let second = h.login(&username).await;
+    let sid = sid_of(&second);
+
+    // Unknown / foreign sid: 404, counter untouched.
+    let (status, _) = h
+        .post("/security/sessions/ffffffffffffffffffffffffffffffff/terminate", &first, json!({ "password": "x" }))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(failed_attempts(&h.pool, user_id).await, 0);
+
+    // Needs an unlocked session when the lock is on.
+    assert_eq!(h.post("/security/lock/lock", &first, json!({})).await.0, StatusCode::NO_CONTENT);
+    let path = format!("/security/sessions/{sid}/terminate");
+    assert_eq!(h.post(&path, &first, json!({ "password": PASSWORD })).await.0, StatusCode::LOCKED);
+    assert_eq!(h.post(&format!("/security/sessions/{sid}/confirm"), &first, json!({})).await.0, StatusCode::LOCKED);
+
+    // Terminating your own current session is allowed.
+    let own = sid_of(&second);
+    let (status, body) = h
+        .post(&format!("/security/sessions/{own}/terminate"), &second, json!({ "password": PASSWORD }))
+        .await;
+    assert_eq!((status, body), (StatusCode::OK, json!({ "ok": true })));
+    assert_eq!(h.get("/chats", &second).await.0, StatusCode::UNAUTHORIZED);
+
+    // Sid-less legacy token: 401 when the lock is on.
+    let legacy = legacy_token(user_id, &username);
+    assert_eq!(h.post(&path, &legacy, json!({ "password": PASSWORD })).await.0, StatusCode::UNAUTHORIZED);
 }

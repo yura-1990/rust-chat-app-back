@@ -46,13 +46,20 @@ pub async fn register(State(state): State<Arc<AppState>>, Json(body): Json<Crede
     }
 }
 
-pub async fn login(State(state): State<Arc<AppState>>, Json(body): Json<Credentials>) -> Response {
+/// Every successful login also posts a "New login" notice, tied to the new
+/// session's `sid`, into the user's Notifications chat (with "Terminate" /
+/// "It's me" actions on the client). Register does not.
+pub async fn login(State(state): State<Arc<AppState>>, meta: RequestMeta, Json(body): Json<Credentials>) -> Response {
     match state.auth.login(&body.username, &body.password).await {
-        Ok((user_id, token)) => Json(AuthResponse {
-            user_id: user_id.to_string(),
-            token,
-        })
-        .into_response(),
+        Ok((user_id, token, sid)) => {
+            let text = security_notice::new_login_text(&meta, security_notice::now_ms());
+            security_notice::post_session_notice(&state, user_id, text, &sid, "login").await;
+            Json(AuthResponse {
+                user_id: user_id.to_string(),
+                token,
+            })
+            .into_response()
+        }
         Err(err) => auth_error_response(err),
     }
 }
@@ -78,6 +85,7 @@ pub(crate) fn auth_error_response(err: AuthError) -> Response {
         AuthError::WeakPassword | AuthError::InvalidHandle | AuthError::BioTooLong => StatusCode::BAD_REQUEST,
         AuthError::InvalidPasscode | AuthError::PasscodeRequired | AuthError::LockNotEnabled => StatusCode::BAD_REQUEST,
         AuthError::InvalidTamperKind => StatusCode::BAD_REQUEST,
+        AuthError::SessionNotFound => StatusCode::NOT_FOUND,
         AuthError::InvalidEmail | AuthError::RecoveryTokenInvalid
         | AuthError::InvalidIdleMinutes
         | AuthError::InvalidIdleSeconds => {
@@ -201,6 +209,57 @@ pub async fn report_lock_tamper(
             }
             StatusCode::NO_CONTENT.into_response()
         }
+        Err(err) => auth_error_response(err),
+    }
+}
+
+/// `POST /security/sessions/{sid}/confirm` — "It's me" on a New-login
+/// notice. 204; 404 if the caller has no notice for `sid`. A notice that
+/// was already terminated stays terminated.
+pub async fn confirm_session(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(sid): Path<String>) -> Response {
+    let user_id = match bearer_user(&headers, &state.auth) {
+        Ok(id) => id,
+        Err(status) => return status.into_response(),
+    };
+    match state.auth.confirm_session_notice(user_id, &sid).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => auth_error_response(err),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct TerminateBody {
+    pub password: String,
+}
+
+/// `POST /security/sessions/{sid}/terminate {"password"}` — "Terminate" on
+/// a New-login notice. 200 `{"ok":true}`: that session is ended (its token
+/// gets 401 everywhere, its sockets close with 4401). Wrong password:
+/// `{"ok":false,"reason":"wrong_password","attempts_remaining":n}`, sharing
+/// the lock failure counter; the 3rd miss force-logs-out the *caller*
+/// (`force_logout`, notice posted). 404 for a sid that isn't the caller's.
+pub async fn terminate_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    meta: RequestMeta,
+    Path(target_sid): Path<String>,
+    Json(body): Json<TerminateBody>,
+) -> Response {
+    let (user_id, sid) = match bearer_session(&headers, &state.auth) {
+        Ok(session) => session,
+        Err(status) => return status.into_response(),
+    };
+    match state.auth.terminate_session(user_id, &sid, &target_sid, &body.password).await {
+        Ok(chat_auth::PasscodeVerifyOutcome::Ok) => {
+            crate::ws::publish_session_terminated(&state, user_id, &target_sid).await;
+            (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+        }
+        Ok(chat_auth::PasscodeVerifyOutcome::WrongPasscode { attempts_remaining }) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": false, "reason": "wrong_password", "attempts_remaining": attempts_remaining })),
+        )
+            .into_response(),
+        Ok(outcome) => lock_outcome_response(&state, user_id, Some(&sid), Credential::Password, &meta, outcome).await,
         Err(err) => auth_error_response(err),
     }
 }
@@ -825,6 +884,8 @@ pub struct ForwardedFromView {
 
 #[derive(Serialize)]
 pub struct MessageView {
+    /// Actionable security notice (Notifications chat only), else null.
+    pub notice: Option<NoticeView>,
     pub id: String,
     pub chat_id: String,
     pub author_id: String,
@@ -850,8 +911,20 @@ pub struct MessageView {
 
 // Shared by `list_messages` and `list_pinned_messages` — same shape either
 // way, just a different source query.
+#[derive(Serialize)]
+pub struct NoticeView {
+    /// "login"
+    pub kind: String,
+    pub sid: String,
+    /// "pending" | "confirmed" | "terminated"
+    pub status: String,
+    /// `sid` is the caller's own current session.
+    pub current: bool,
+}
+
 fn message_view(state: &AppState, chat_id: i64, m: chat_service::Message) -> MessageView {
     MessageView {
+        notice: None,
         id: m.id.to_string(),
         chat_id: chat_id.to_string(),
         author_id: m.author_id.to_string(),
@@ -905,10 +978,11 @@ pub async fn list_messages(
     Path(chat_id): Path<i64>,
     Query(query): Query<ListMessagesQuery>,
 ) -> Response {
-    let user_id = match bearer_user(&headers, &state.auth) {
-        Ok(id) => id,
+    let claims = match bearer_claims(&headers, &state.auth) {
+        Ok(claims) => claims,
         Err(status) => return status.into_response(),
     };
+    let user_id = claims.user_id;
 
     match state.chat.is_member(chat_id, user_id).await {
         Ok(true) => {}
@@ -923,16 +997,37 @@ pub async fn list_messages(
     };
 
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    match state.chat.recent_messages(chat_id, user_id, limit, before).await {
-        Ok(messages) => Json(
-            messages
-                .into_iter()
-                .map(|m| message_view(&state, chat_id, m))
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
+    let messages = match state.chat.recent_messages(chat_id, user_id, limit, before).await {
+        Ok(messages) => messages,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let ids: Vec<i64> = messages.iter().map(|m| m.id).collect();
+    let notices = match state.chat.session_notices_for(user_id, &ids).await {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(message_id, kind, sid, status)| (message_id, (kind, sid, status)))
+            .collect::<std::collections::HashMap<_, _>>(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let mut notices = notices;
+    Json(
+        messages
+            .into_iter()
+            .map(|m| {
+                let notice = notices.remove(&m.id).map(|(kind, sid, status)| NoticeView {
+                    current: claims.sid.as_deref() == Some(sid.as_str()),
+                    kind,
+                    sid,
+                    status,
+                });
+                MessageView {
+                    notice,
+                    ..message_view(&state, chat_id, m)
+                }
+            })
+            .collect::<Vec<_>>(),
+    )
+    .into_response()
 }
 
 #[derive(Serialize)]
