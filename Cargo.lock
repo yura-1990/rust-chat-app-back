@@ -922,6 +922,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "image",
+ "jsonwebtoken",
  "prost",
  "regex",
  "reqwest",

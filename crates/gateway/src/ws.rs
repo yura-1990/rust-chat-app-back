@@ -2,13 +2,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::IntoResponse;
 use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 
 use chat_proto::chat::v1::envelope::Payload;
 use chat_proto::chat::v1::{
@@ -24,23 +24,66 @@ pub async fn upgrade(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
-async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
-    let (sink, mut stream) = socket.split();
+/// App Lock v2: close code sent when the device session is locked (at
+/// hello or by the periodic re-check). 4000-4999 is the app-private range.
+pub const CLOSE_LOCKED: u16 = 4423;
+/// How often an open socket re-checks its device session's lock state.
+const LOCK_RECHECK: Duration = Duration::from_secs(15);
 
-    let Some(user_id) = authenticate(&mut stream, &state).await else {
+fn locked_close_frame() -> Message {
+    Message::Close(Some(CloseFrame {
+        code: CLOSE_LOCKED,
+        reason: "locked".into(),
+    }))
+}
+
+/// Same rule as the HTTP lock guard: with the lock on, the session must
+/// have a `sid` and be unlocked. Fails closed on a DB error.
+async fn session_locked(state: &AppState, user_id: i64, sid: Option<&str>) -> bool {
+    match state.auth.lock_state(user_id, sid).await {
+        Ok(lock) => lock.is_some_and(|lock| lock.is_locked()),
+        Err(err) => {
+            tracing::warn!(?err, user_id, "app lock lookup failed; closing socket");
+            true
+        }
+    }
+}
+
+async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
+    let (mut sink, mut stream) = socket.split();
+
+    let Some((user_id, sid)) = authenticate(&mut stream, &state).await else {
         return;
     };
+    if session_locked(&state, user_id, sid.as_deref()).await {
+        tracing::info!(user_id, "hello refused: device session locked");
+        let _ = sink.send(locked_close_frame()).await;
+        return;
+    }
     tracing::info!(user_id, "client authenticated");
 
     // Every outgoing frame — the hello ack, heartbeat acks, errors, and
     // fanned-out messages from NATS — funnels through this channel into a
-    // single task that owns the socket's write half.
+    // single task that owns the socket's write half. `close_rx` lets the
+    // lock re-check send a close frame through that same owner.
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
+    let (close_tx, mut close_rx) = oneshot::channel::<Message>();
     let writer = tokio::spawn(async move {
         let mut sink = sink;
-        while let Some(bytes) = rx.recv().await {
-            if sink.send(Message::Binary(bytes.into())).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                bytes = rx.recv() => {
+                    let Some(bytes) = bytes else { break };
+                    if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                        break;
+                    }
+                }
+                frame = &mut close_rx => {
+                    if let Ok(frame) = frame {
+                        let _ = sink.send(frame).await;
+                    }
+                    break;
+                }
             }
         }
     });
@@ -52,7 +95,23 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 
     let subscriptions = subscribe_to_memberships(&state, user_id, tx.clone()).await;
 
-    while let Some(Ok(msg)) = stream.next().await {
+    let mut lock_check = tokio::time::interval_at(tokio::time::Instant::now() + LOCK_RECHECK, LOCK_RECHECK);
+    let mut close_tx = Some(close_tx);
+    loop {
+        let msg = tokio::select! {
+            msg = stream.next() => msg,
+            _ = lock_check.tick() => {
+                if session_locked(&state, user_id, sid.as_deref()).await {
+                    tracing::info!(user_id, "device session locked; closing socket");
+                    if let Some(close_tx) = close_tx.take() {
+                        let _ = close_tx.send(locked_close_frame());
+                    }
+                    break;
+                }
+                continue;
+            }
+        };
+        let Some(Ok(msg)) = msg else { break };
         let data = match msg {
             Message::Binary(data) => data,
             Message::Close(_) => break,
@@ -175,13 +234,18 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     for handle in subscriptions.handles.lock().await.drain(..) {
         handle.abort();
     }
-    writer.abort();
+    if close_tx.is_none() {
+        // Give the writer a moment to flush the lock close frame.
+        let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+    } else {
+        writer.abort();
+    }
 }
 
 /// Reads the first frame, requires it to be `Hello`, and resolves its token
 /// to a real user ID. Anything else (wrong op, bad token, timeout) closes
 /// the connection without a reply — there's no session yet to reply on.
-async fn authenticate(stream: &mut SplitStream<WebSocket>, state: &AppState) -> Option<i64> {
+async fn authenticate(stream: &mut SplitStream<WebSocket>, state: &AppState) -> Option<(i64, Option<String>)> {
     let first = tokio::time::timeout(Duration::from_secs(10), stream.next()).await;
     let Ok(Some(Ok(Message::Binary(data)))) = first else {
         return None;
@@ -190,7 +254,7 @@ async fn authenticate(stream: &mut SplitStream<WebSocket>, state: &AppState) -> 
         Some(Payload::Hello(hello)) => hello,
         _ => return None,
     };
-    state.auth.verify_token(&hello.token).ok().map(|claims| claims.user_id)
+    state.auth.verify_token(&hello.token).ok().map(|claims| (claims.user_id, claims.sid))
 }
 
 /// All NATS subscriptions a connection is holding — both the per-chat ones

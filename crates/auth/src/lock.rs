@@ -16,6 +16,19 @@ pub(crate) fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64
 }
 
+/// How long a device session stays unlocked without a heartbeat (App
+/// Lock v2). The client heartbeats every 30 s only while the user is
+/// active, so an idle or frozen tab locks on the server within this.
+pub const SESSION_IDLE_MS: i64 = 90_000;
+
+/// Random 128-bit device-session id, hex — the JWT `sid` claim.
+pub fn generate_session_id() -> String {
+    use rand::Rng;
+    let mut bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
 pub const RECOVERY_TOKEN_TTL_MS: i64 = 15 * 60 * 1000;
 
 pub fn generate_recovery_token() -> String {
@@ -32,7 +45,16 @@ pub fn hash_recovery_token(token: &str) -> String {
 
 #[cfg(test)]
 mod recovery_tests {
-    use super::{generate_recovery_token, hash_recovery_token};
+    use super::{generate_recovery_token, generate_session_id, hash_recovery_token};
+
+    #[test]
+    fn session_ids_are_unique_and_32_hex_chars() {
+        let a = generate_session_id();
+        let b = generate_session_id();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+    }
 
     #[test]
     fn tokens_are_unique_and_64_hex_chars() {

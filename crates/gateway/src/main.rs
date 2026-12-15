@@ -1,6 +1,9 @@
 mod config;
 mod http;
 mod link_preview;
+mod lock_guard;
+#[cfg(test)]
+mod lock_tests;
 mod media;
 mod secret;
 mod state;
@@ -50,7 +53,20 @@ async fn main() -> anyhow::Result<()> {
         link_previews: std::sync::Mutex::new(std::collections::HashMap::new()),
     });
 
-    let app = Router::new()
+    let app = build_router(state);
+
+    let listener = tokio::net::TcpListener::bind(&config.addr).await?;
+    tracing::info!(addr = %config.addr, "gateway listening");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    Ok(())
+}
+
+fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
         .route("/health", get(health))
         .route("/ws", get(ws::upgrade))
         .route("/auth/register", post(http::register))
@@ -75,6 +91,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/security/lock/setup", post(http::setup_lock))
         .route("/security/lock/verify", post(http::verify_lock))
         .route("/security/lock/disable", post(http::disable_lock))
+        .route("/security/lock/lock", post(http::lock_session))
+        .route("/security/lock/heartbeat", post(http::lock_heartbeat))
+        .route("/security/lock/reset-with-password", post(http::reset_lock_with_password))
         .route("/account/email", patch(http::set_email))
         .route("/security/lock/recovery/request", post(http::request_lock_recovery))
         .route("/security/lock/recovery/confirm", post(http::confirm_lock_recovery))
@@ -127,18 +146,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/users/{user_id}/unblock", post(http::unblock_user))
         .route("/users/{user_id}/report-spam", post(http::report_spam))
         .route("/blocks", get(http::list_blocked))
+        // App Lock v2: inside CORS so a 423/401 still carries CORS headers.
+        .layer(axum::middleware::from_fn_with_state(state.clone(), lock_guard::enforce))
         .layer(CorsLayer::permissive()) // dev only — scope this down before Phase 1 ships
         .layer(TraceLayer::new_for_http())
-        .with_state(state);
-
-    let listener = tokio::net::TcpListener::bind(&config.addr).await?;
-    tracing::info!(addr = %config.addr, "gateway listening");
-
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
-
-    Ok(())
+        .with_state(state)
 }
 
 async fn health() -> &'static str {

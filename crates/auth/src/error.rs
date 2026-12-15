@@ -30,4 +30,6 @@ pub enum AuthError {
     EmailTaken,
     #[error("recovery token is invalid or expired")]
     RecoveryTokenInvalid,
+    #[error("device session is no longer valid; log in again")]
+    SessionInvalid,
 }

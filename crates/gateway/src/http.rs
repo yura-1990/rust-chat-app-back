@@ -73,7 +73,7 @@ fn now_ms() -> i64 {
 pub(crate) fn auth_error_response(err: AuthError) -> Response {
     let status = match err {
         AuthError::UsernameTaken | AuthError::HandleTaken => StatusCode::CONFLICT,
-        AuthError::InvalidCredentials | AuthError::InvalidToken => StatusCode::UNAUTHORIZED,
+        AuthError::InvalidCredentials | AuthError::InvalidToken | AuthError::SessionInvalid => StatusCode::UNAUTHORIZED,
         AuthError::WeakPassword | AuthError::InvalidHandle | AuthError::BioTooLong => StatusCode::BAD_REQUEST,
         AuthError::InvalidPasscode | AuthError::PasscodeRequired | AuthError::LockNotEnabled => StatusCode::BAD_REQUEST,
         AuthError::InvalidEmail | AuthError::RecoveryTokenInvalid => StatusCode::BAD_REQUEST,
@@ -883,6 +883,10 @@ pub struct MeResponse {
     pub bio: Option<String>,
     pub avatar_url: Option<String>,
     pub lock_enabled: bool,
+    /// App Lock v2: true when the lock is on and this token's device
+    /// session isn't unlocked (including a pre-v2 token with no `sid`) —
+    /// the client should show `/lock` (or, with no `sid`, log in again).
+    pub session_locked: bool,
     pub email: Option<String>,
 }
 
@@ -897,6 +901,10 @@ pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                 Ok(security) => security,
                 Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             };
+            let session_locked = match state.auth.lock_state(claims.user_id, claims.sid.as_deref()).await {
+                Ok(lock) => lock.is_some_and(|lock| lock.is_locked()),
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
             Json(MeResponse {
                 user_id: user.user_id.to_string(),
                 username: user.username,
@@ -904,6 +912,7 @@ pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                 bio: user.bio,
                 avatar_url: user.active_avatar_media_id.map(|id| state.media.avatar_url(id)),
                 lock_enabled: security.as_ref().map(|s| s.lock_enabled).unwrap_or(false),
+                session_locked,
                 email: security.and_then(|s| s.email),
             })
             .into_response()
@@ -991,26 +1000,106 @@ fn passcode_outcome_json(outcome: chat_auth::PasscodeVerifyOutcome) -> serde_jso
 }
 
 pub async fn setup_lock(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<SetupLockBody>) -> Response {
-    let user_id = match bearer_user(&headers, &state.auth) {
-        Ok(id) => id,
+    let claims = match bearer_claims(&headers, &state.auth) {
+        Ok(claims) => claims,
         Err(status) => return status.into_response(),
     };
+    let user_id = claims.user_id;
     match state
         .auth
         .setup_passcode(user_id, &body.passcode, body.current_passcode.as_deref())
         .await
     {
+        Ok(outcome) => {
+            // The user just typed the PIN on this device: turning the lock
+            // on (or changing the PIN) must not lock them out on the spot.
+            if matches!(outcome, chat_auth::PasscodeVerifyOutcome::Ok)
+                && let Some(sid) = claims.sid.as_deref()
+                && state.auth.unlock_session(user_id, sid).await.is_err()
+            {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            (StatusCode::OK, Json(passcode_outcome_json(outcome))).into_response()
+        }
+        Err(err) => auth_error_response(err),
+    }
+}
+
+/// Bearer claims that must carry a device-session id (App Lock v2). A
+/// pre-v2 token without `sid` gets 401 so the client logs in again.
+fn bearer_session(headers: &HeaderMap, auth: &chat_auth::AuthService) -> Result<(i64, String), StatusCode> {
+    let claims = bearer_claims(headers, auth)?;
+    let sid = claims.sid.ok_or(StatusCode::UNAUTHORIZED)?;
+    Ok((claims.user_id, sid))
+}
+
+pub async fn verify_lock(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<PasscodeBody>) -> Response {
+    let (user_id, sid) = match bearer_session(&headers, &state.auth) {
+        Ok(session) => session,
+        Err(status) => return status.into_response(),
+    };
+    match state.auth.unlock_with_passcode(user_id, &sid, &body.passcode).await {
         Ok(outcome) => (StatusCode::OK, Json(passcode_outcome_json(outcome))).into_response(),
         Err(err) => auth_error_response(err),
     }
 }
 
-pub async fn verify_lock(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<PasscodeBody>) -> Response {
-    let user_id = match bearer_user(&headers, &state.auth) {
-        Ok(id) => id,
+/// `POST /security/lock/lock` — locks this device session now. 204.
+pub async fn lock_session(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let (user_id, sid) = match bearer_session(&headers, &state.auth) {
+        Ok(session) => session,
         Err(status) => return status.into_response(),
     };
-    match state.auth.verify_passcode(user_id, &body.passcode).await {
+    match state.auth.lock_session(user_id, &sid).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => StatusCode::UNAUTHORIZED.into_response(),
+        Err(err) => auth_error_response(err),
+    }
+}
+
+/// `POST /security/lock/heartbeat` — extends an unlocked session by
+/// `SESSION_IDLE_MS`. 204, or 423 if the session is already locked.
+pub async fn lock_heartbeat(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let (user_id, sid) = match bearer_session(&headers, &state.auth) {
+        Ok(session) => session,
+        Err(status) => return status.into_response(),
+    };
+    match state.auth.heartbeat(user_id, &sid).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => StatusCode::LOCKED.into_response(),
+        Err(err) => auth_error_response(err),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ResetWithPasswordBody {
+    pub username: String,
+    pub password: String,
+    pub new_passcode: String,
+}
+
+/// `POST /security/lock/reset-with-password` — forgot-PIN with the account
+/// login + password. Same response shape as `/verify`; a wrong username or
+/// password both come back as `wrong_credentials`.
+pub async fn reset_lock_with_password(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<ResetWithPasswordBody>,
+) -> Response {
+    let (user_id, sid) = match bearer_session(&headers, &state.auth) {
+        Ok(session) => session,
+        Err(status) => return status.into_response(),
+    };
+    match state
+        .auth
+        .reset_passcode_with_password(user_id, &sid, &body.username, &body.password, &body.new_passcode)
+        .await
+    {
+        Ok(chat_auth::PasscodeVerifyOutcome::WrongPasscode { attempts_remaining }) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": false, "reason": "wrong_credentials", "attempts_remaining": attempts_remaining })),
+        )
+            .into_response(),
         Ok(outcome) => (StatusCode::OK, Json(passcode_outcome_json(outcome))).into_response(),
         Err(err) => auth_error_response(err),
     }
@@ -1605,7 +1694,7 @@ pub fn bearer_user(headers: &HeaderMap, auth: &chat_auth::AuthService) -> Result
     bearer_claims(headers, auth).map(|claims| claims.user_id)
 }
 
-fn bearer_claims(headers: &HeaderMap, auth: &chat_auth::AuthService) -> Result<chat_auth::Claims, StatusCode> {
+pub(crate) fn bearer_claims(headers: &HeaderMap, auth: &chat_auth::AuthService) -> Result<chat_auth::Claims, StatusCode> {
     let header = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
