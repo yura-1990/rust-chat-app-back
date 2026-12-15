@@ -77,7 +77,12 @@ async fn harness() -> Option<Harness> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, crate::build_router(state)).await.unwrap();
+        axum::serve(
+            listener,
+            crate::build_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     Some(Harness {
         base: format!("http://{addr}"),
@@ -873,4 +878,273 @@ async fn idle_seconds_needs_unlocked_session() {
     let legacy = legacy_token(user_id, &username);
     assert_eq!(patch_settings(&h, &legacy, json!({ "idle_seconds": 600 })).await, StatusCode::UNAUTHORIZED);
     assert_eq!(h.get("/me", &token).await.1["lock_idle_seconds"], 30);
+}
+
+// --- Round 7: per-user Notifications chat, security notices, tamper ------
+
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+impl Harness {
+    async fn post_ua(&self, path: &str, token: &str, body: Value) -> (StatusCode, Value) {
+        let response = self
+            .http
+            .post(format!("{}{path}", self.base))
+            .header("authorization", format!("Bearer {token}"))
+            .header("user-agent", UA)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+
+    async fn login(&self, username: &str) -> String {
+        let (status, body) = self
+            .send(
+                reqwest::Method::POST,
+                "/auth/login",
+                None,
+                Some(json!({ "username": username, "password": PASSWORD })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["token"].as_str().unwrap().to_string()
+    }
+
+    async fn notifications_chat(&self, token: &str) -> Option<Value> {
+        let (status, chats) = self.get("/chats", token).await;
+        assert_eq!(status, StatusCode::OK);
+        chats.as_array().unwrap().iter().find(|c| c["is_notifications"] == true).cloned()
+    }
+
+    async fn notification_texts(&self, token: &str) -> Vec<String> {
+        let Some(chat) = self.notifications_chat(token).await else { return Vec::new() };
+        let chat_id = chat["chat_id"].as_str().unwrap();
+        let (status, messages) = self.get(&format!("/chats/{chat_id}/messages"), token).await;
+        assert_eq!(status, StatusCode::OK);
+        messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                assert_eq!(m["author_id"], chat_service::SYSTEM_USER_ID.to_string(), "sent by the system user");
+                m["text"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn notifications_chat_is_created_once_and_listed() {
+    let Some(h) = harness().await else { return };
+    let (_, _, token) = h.register().await;
+    assert!(h.notifications_chat(&token).await.is_none(), "lazy: not there before first use");
+
+    let (status, a) = h.post("/chats/notifications", &token, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, b) = h.post("/chats/notifications", &token, json!({})).await;
+    assert_eq!(a["chat_id"], b["chat_id"], "exactly one per user");
+
+    let chat = h.notifications_chat(&token).await.expect("listed");
+    assert_eq!(chat["chat_id"], a["chat_id"]);
+    assert_eq!(chat["is_notifications"], true);
+    assert_eq!(chat["is_self"], false);
+    assert_eq!(chat["other_username"], "connect");
+    assert_eq!(chat["other_user_id"], chat_service::SYSTEM_USER_ID.to_string());
+    assert_eq!(chat["member_count"], 1);
+
+    // Everyone else's chats don't carry the flag.
+    let (_, saved) = h.post("/chats/saved", &token, json!({})).await;
+    let (_, chats) = h.get("/chats", &token).await;
+    let saved_row = chats.as_array().unwrap().iter().find(|c| c["chat_id"] == saved["chat_id"]).unwrap().clone();
+    assert_eq!(saved_row["is_notifications"], false);
+}
+
+#[tokio::test]
+async fn notifications_chat_is_read_only() {
+    use chat_proto::chat::v1::envelope::Payload;
+    use chat_proto::chat::v1::{EditMessage, Envelope, Op, SendMessage};
+    use futures_util::{SinkExt, StreamExt};
+    use prost::Message as _;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let Some(h) = harness().await else { return };
+    let (_, _, token) = h.register().await;
+    let (_, chat) = h.post("/chats/notifications", &token, json!({})).await;
+    let chat_id: u64 = chat["chat_id"].as_str().unwrap().parse().unwrap();
+
+    // Can't leave it, upload into it or forward into it.
+    assert_eq!(
+        h.send(reqwest::Method::DELETE, &format!("/chats/{chat_id}"), Some(&token), None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, _) = h
+        .post(&format!("/chats/{chat_id}/media/forward"), &token, json!({ "source_chat_id": "1", "media_id": "1" }))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let mut socket = ws::hello(&h, &token).await;
+    ws::expect_hello_ack(&mut socket).await;
+    for payload in [
+        Payload::SendMessage(SendMessage {
+            chat_id,
+            text: "hi".into(),
+            ..Default::default()
+        }),
+        Payload::EditMessage(EditMessage {
+            chat_id,
+            message_id: 1,
+            text: "x".into(),
+        }),
+    ] {
+        let op = if matches!(payload, Payload::SendMessage(_)) { Op::SendMessage } else { Op::EditMessage };
+        let envelope = Envelope { op: op as i32, seq: 2, payload: Some(payload) };
+        socket.send(Message::Binary(envelope.encode_to_vec().into())).await.unwrap();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Binary(data) = frame else { panic!("expected an error envelope") };
+        match Envelope::decode(data.as_ref()).unwrap().payload {
+            Some(Payload::Error(err)) => assert_eq!(err.code, 403),
+            other => panic!("expected 403 error, got {other:?}"),
+        }
+    }
+    assert!(h.notification_texts(&token).await.is_empty(), "nothing was posted");
+}
+
+#[tokio::test]
+async fn force_logout_posts_a_security_notice() {
+    let Some(h) = harness().await else { return };
+    let (username, _, token) = h.register_locked_user().await;
+    for _ in 0..3 {
+        h.post_ua("/security/lock/verify", &token, json!({ "passcode": "0000" })).await;
+    }
+    let fresh = h.login(&username).await;
+    let texts = h.notification_texts(&fresh).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    let text = &texts[0];
+    assert!(text.starts_with("⚠️ Someone entered a wrong passcode 3 times on Chrome on Windows (IP 127.0.0.1) at "), "{text}");
+    assert!(text.ends_with("Z. That device was signed out. If it wasn't you, change your password."), "{text}");
+    let chat = h.notifications_chat(&fresh).await.unwrap();
+    assert_eq!(chat["unread_count"], 1);
+    assert_eq!(chat["last_message"]["text"], text.as_str());
+}
+
+#[tokio::test]
+async fn force_logout_via_password_reset_posts_a_notice() {
+    let Some(h) = harness().await else { return };
+    let (username, _, token) = h.register_locked_user().await;
+    for _ in 0..3 {
+        h.post_ua(
+            "/security/lock/reset-with-password",
+            &token,
+            json!({ "username": username, "password": "wrong-password" }),
+        )
+        .await;
+    }
+    let fresh = h.login(&username).await;
+    let texts = h.notification_texts(&fresh).await;
+    assert_eq!(texts.len(), 1);
+    assert!(texts[0].starts_with("⚠️ Someone entered a wrong password 3 times on Chrome on Windows (IP 127.0.0.1)"), "{}", texts[0]);
+}
+
+#[tokio::test]
+async fn tamper_ends_session_locks_out_and_posts() {
+    let Some(h) = harness().await else { return };
+    let (username, user_id, token) = h.register_locked_user().await;
+    let mut socket = ws::hello(&h, &token).await;
+    ws::expect_hello_ack(&mut socket).await;
+    assert_eq!(h.post("/security/lock/lock", &token, json!({})).await.0, StatusCode::NO_CONTENT);
+    ws::expect_locked_close(&mut socket, std::time::Duration::from_secs(2)).await;
+
+    // Allowed while locked.
+    let (status, _) = h.post_ua("/security/lock/tamper", &token, json!({ "kind": "devtools" })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(h.unlocked_until(user_id).await, None, "session ended");
+    assert_eq!(h.get("/chats", &token).await.0, StatusCode::LOCKED);
+    assert_eq!(h.post("/security/lock/tamper", &token, json!({ "kind": "devtools" })).await.0, StatusCode::UNAUTHORIZED);
+
+    let fresh = h.login(&username).await;
+    let (_, body) = h.post("/security/lock/verify", &fresh, json!({ "passcode": "1234" })).await;
+    assert_eq!(body["reason"], "locked_out", "30 s lockout set");
+    let texts = h.notification_texts(&fresh).await;
+    assert_eq!(texts.len(), 1);
+    assert!(
+        texts[0].starts_with("🚫 Someone tried to bypass App Lock (devtools) on Chrome on Windows (IP 127.0.0.1) at "),
+        "{}",
+        texts[0]
+    );
+    assert!(texts[0].ends_with("Z. That device was signed out."), "{}", texts[0]);
+}
+
+#[tokio::test]
+async fn tamper_closes_open_socket_and_validates_input() {
+    let Some(h) = harness().await else { return };
+    let (username, user_id, token) = h.register_locked_user().await;
+    for bad in [json!({ "kind": "x".repeat(65) }), json!({ "kind": "" }), json!({ "kind": "a\nb" })] {
+        assert_eq!(h.post("/security/lock/tamper", &token, bad).await.0, StatusCode::BAD_REQUEST);
+    }
+    let legacy = legacy_token(user_id, &username);
+    assert_eq!(h.post("/security/lock/tamper", &legacy, json!({ "kind": "x" })).await.0, StatusCode::UNAUTHORIZED);
+
+    let mut socket = ws::hello(&h, &token).await;
+    ws::expect_hello_ack(&mut socket).await;
+    let (status, _) = h.post("/security/lock/tamper", &token, json!({ "kind": "x".repeat(64) })).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    ws::expect_locked_close(&mut socket, std::time::Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn tamper_reports_capped_at_five_per_hour() {
+    let Some(h) = harness().await else { return };
+    let (username, _, _) = h.register_locked_user().await;
+    for i in 0..7 {
+        let token = h.login(&username).await;
+        let (status, _) = h.post("/security/lock/tamper", &token, json!({ "kind": format!("k{i}") })).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(h.get("/chats", &token).await.0, StatusCode::LOCKED, "session still ended past the cap");
+    }
+    let token = h.login(&username).await;
+    assert_eq!(h.notification_texts(&token).await.len(), 5);
+}
+
+#[tokio::test]
+async fn system_user_is_not_loginable_or_findable() {
+    let Some(h) = harness().await else { return };
+    let (_, _, token) = h.register().await;
+    for password in ["", "!", "connect", PASSWORD] {
+        let (status, _) = h
+            .send(
+                reqwest::Method::POST,
+                "/auth/login",
+                None,
+                Some(json!({ "username": "connect", "password": password })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(h.get("/users/lookup?username=connect", &token).await.0, StatusCode::NOT_FOUND);
+    let (_, found) = h.get("/users/search?q=connect", &token).await;
+    assert!(
+        !found.as_array().unwrap().iter().any(|u| u["user_id"] == "1" || u["username"] == "connect"),
+        "{found}"
+    );
+    let (status, _) = h
+        .post("/chats/direct", &token, json!({ "with_user_id": chat_service::SYSTEM_USER_ID.to_string() }))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = h
+        .send(
+            reqwest::Method::POST,
+            "/auth/register",
+            None,
+            Some(json!({ "username": "connect", "password": PASSWORD })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
 }

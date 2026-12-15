@@ -520,6 +520,9 @@ async fn handle_send_message(state: &AppState, user_id: i64, send_message: SendM
                 return Err(error_envelope(403, "only channel admins can post here"));
             }
         }
+        Ok(Some(kind)) if kind == "notifications" => {
+            return Err(error_envelope(403, "the notifications chat is read-only"));
+        }
         Ok(Some(kind)) if kind == "secret" => {
             if let Some(msg) = secret_send_violation(&send_message) {
                 return Err(error_envelope(400, msg));
@@ -652,6 +655,9 @@ async fn handle_edit_message(state: &AppState, user_id: i64, edit_message: EditM
     }
 
     let is_secret = match state.chat.chat_kind(chat_id).await {
+        Ok(Some(kind)) if kind == "notifications" => {
+            return Err(error_envelope(403, "the notifications chat is read-only"));
+        }
         Ok(Some(kind)) if kind == "secret" => {
             if let Some(msg) = secret_edit_violation(&edit_message.text) {
                 return Err(error_envelope(400, msg));

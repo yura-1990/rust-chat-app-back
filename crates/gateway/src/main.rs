@@ -6,6 +6,7 @@ mod lock_guard;
 mod lock_tests;
 mod media;
 mod secret;
+mod security_notice;
 mod state;
 mod ws;
 
@@ -58,7 +59,8 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&config.addr).await?;
     tracing::info!(addr = %config.addr, "gateway listening");
 
-    axum::serve(listener, app)
+    // Peer address for security notices (no X-Forwarded-For trust).
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
@@ -95,6 +97,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/security/lock/heartbeat", post(http::lock_heartbeat))
         .route("/security/lock/reset-with-password", post(http::reset_lock_with_password))
         .route("/security/lock/settings", patch(http::set_lock_settings))
+        .route("/security/lock/tamper", post(http::report_lock_tamper))
         .route("/account/email", patch(http::set_email))
         .route("/security/lock/recovery/request", post(http::request_lock_recovery))
         .route("/security/lock/recovery/confirm", post(http::confirm_lock_recovery))
@@ -112,6 +115,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/chats", get(http::list_chats))
         .route("/chats/direct", post(http::create_direct_chat))
         .route("/chats/saved", post(http::get_or_create_saved_messages))
+        .route("/chats/notifications", post(http::get_or_create_notifications_chat))
         .route("/chats/group", post(http::create_group_chat))
         .route("/chats/channel", post(http::create_channel_chat))
         .route("/chats/{chat_id}/members", get(http::list_group_members))

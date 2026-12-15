@@ -10,6 +10,7 @@ use chat_proto::chat::v1::{Envelope, MessageCreated, Op};
 use serde::{Deserialize, Serialize};
 
 use crate::media;
+use crate::security_notice::{self, Credential, RequestMeta};
 use crate::state::AppState;
 use crate::ws::publish_to_chat;
 
@@ -76,6 +77,7 @@ pub(crate) fn auth_error_response(err: AuthError) -> Response {
         AuthError::InvalidCredentials | AuthError::InvalidToken | AuthError::SessionInvalid => StatusCode::UNAUTHORIZED,
         AuthError::WeakPassword | AuthError::InvalidHandle | AuthError::BioTooLong => StatusCode::BAD_REQUEST,
         AuthError::InvalidPasscode | AuthError::PasscodeRequired | AuthError::LockNotEnabled => StatusCode::BAD_REQUEST,
+        AuthError::InvalidTamperKind => StatusCode::BAD_REQUEST,
         AuthError::InvalidEmail | AuthError::RecoveryTokenInvalid
         | AuthError::InvalidIdleMinutes
         | AuthError::InvalidIdleSeconds => {
@@ -109,6 +111,10 @@ pub async fn create_direct_chat(
     let Ok(with_user_id) = body.with_user_id.parse::<i64>() else {
         return (StatusCode::BAD_REQUEST, "with_user_id must be a numeric id").into_response();
     };
+    // The system sender only ever writes into Notifications chats.
+    if with_user_id == chat_service::SYSTEM_USER_ID {
+        return StatusCode::FORBIDDEN.into_response();
+    }
 
     match state.chat.is_blocked(user_id, with_user_id).await {
         Ok(true) => return (StatusCode::FORBIDDEN, "blocked").into_response(),
@@ -149,6 +155,56 @@ pub async fn get_or_create_saved_messages(State(state): State<Arc<AppState>>, he
     }
 }
 
+/// `POST /chats/notifications` — the caller's read-only Notifications chat,
+/// created on first call (idempotent, like `/chats/saved`).
+pub async fn get_or_create_notifications_chat(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let user_id = match bearer_user(&headers, &state.auth) {
+        Ok(id) => id,
+        Err(status) => return status.into_response(),
+    };
+    match state.chat.get_or_create_notifications_chat(user_id).await {
+        Ok((chat_id, _)) => Json(ChatResponse {
+            chat_id: chat_id.to_string(),
+        })
+        .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct TamperBody {
+    pub kind: String,
+}
+
+/// `POST /security/lock/tamper {"kind": "..."}` — the client caught an
+/// attempt to get past the lock screen. Allowed while locked; needs a live
+/// device session (401 otherwise, so a session reports at most once). Ends
+/// the session, closes its sockets (4423), starts the 30 s lockout and
+/// posts a notice (at most 5 per user per hour; beyond that dropped
+/// silently). 204; 400 for a bad `kind` or the lock being off.
+pub async fn report_lock_tamper(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    meta: RequestMeta,
+    Json(body): Json<TamperBody>,
+) -> Response {
+    let (user_id, sid) = match bearer_session(&headers, &state.auth) {
+        Ok(session) => session,
+        Err(status) => return status.into_response(),
+    };
+    match state.auth.report_tamper(user_id, &sid, &body.kind).await {
+        Ok(announce) => {
+            crate::ws::publish_session_locked(&state, user_id, &sid).await;
+            if announce {
+                let text = security_notice::tamper_text(&body.kind, &meta, security_notice::now_ms());
+                security_notice::post(&state, user_id, text).await;
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(err) => auth_error_response(err),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct CreateGroupChat {
     pub title: String,
@@ -177,7 +233,7 @@ fn join_names(names: &[String]) -> String {
 /// the same delivery path `ws::handle_send_message` uses, just invoked from
 /// the HTTP side for group creation, where there's no open WS frame to
 /// react to in the first place.
-async fn broadcast_system_message(state: &Arc<AppState>, message: chat_service::Message) {
+pub(crate) async fn broadcast_system_message(state: &Arc<AppState>, message: chat_service::Message) {
     let envelope = Envelope {
         op: Op::MessageCreated as i32,
         seq: 0,
@@ -1016,16 +1072,23 @@ fn passcode_outcome_json(outcome: chat_auth::PasscodeVerifyOutcome) -> serde_jso
 /// `ForceLogout` the session row is already gone (deleted in the same
 /// transaction as the failed attempt), and this also tells that session's
 /// open sockets to close now rather than at their next re-check.
+///
+/// Every `ForceLogout` also posts a security notice into the user's
+/// Notifications chat naming the device, IP and time.
 async fn lock_outcome_response(
-    state: &AppState,
+    state: &Arc<AppState>,
     user_id: i64,
     sid: Option<&str>,
+    credential: Credential,
+    meta: &RequestMeta,
     outcome: chat_auth::PasscodeVerifyOutcome,
 ) -> Response {
-    if matches!(outcome, chat_auth::PasscodeVerifyOutcome::ForceLogout)
-        && let Some(sid) = sid
-    {
-        crate::ws::publish_session_locked(state, user_id, sid).await;
+    if matches!(outcome, chat_auth::PasscodeVerifyOutcome::ForceLogout) {
+        if let Some(sid) = sid {
+            crate::ws::publish_session_locked(state, user_id, sid).await;
+        }
+        let text = security_notice::force_logout_text(credential, meta, security_notice::now_ms());
+        security_notice::post(state, user_id, text).await;
     }
     (StatusCode::OK, Json(passcode_outcome_json(outcome))).into_response()
 }
@@ -1033,7 +1096,12 @@ async fn lock_outcome_response(
 /// Needs a live device session (401 for a sid-less token or a session
 /// row that's gone): the session is unlocked on success, so turning the
 /// lock on here never locks this device on the spot.
-pub async fn setup_lock(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<SetupLockBody>) -> Response {
+pub async fn setup_lock(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    meta: RequestMeta,
+    Json(body): Json<SetupLockBody>,
+) -> Response {
     let (user_id, sid) = match bearer_session(&headers, &state.auth) {
         Ok(session) => session,
         Err(status) => return status.into_response(),
@@ -1043,7 +1111,7 @@ pub async fn setup_lock(State(state): State<Arc<AppState>>, headers: HeaderMap, 
         .setup_passcode(user_id, &sid, &body.passcode, body.current_passcode.as_deref())
         .await
     {
-        Ok(outcome) => lock_outcome_response(&state, user_id, Some(&sid), outcome).await,
+        Ok(outcome) => lock_outcome_response(&state, user_id, Some(&sid), Credential::Passcode, &meta, outcome).await,
         Err(err) => auth_error_response(err),
     }
 }
@@ -1056,13 +1124,18 @@ fn bearer_session(headers: &HeaderMap, auth: &chat_auth::AuthService) -> Result<
     Ok((claims.user_id, sid))
 }
 
-pub async fn verify_lock(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<PasscodeBody>) -> Response {
+pub async fn verify_lock(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    meta: RequestMeta,
+    Json(body): Json<PasscodeBody>,
+) -> Response {
     let (user_id, sid) = match bearer_session(&headers, &state.auth) {
         Ok(session) => session,
         Err(status) => return status.into_response(),
     };
     match state.auth.verify_passcode(user_id, &sid, &body.passcode).await {
-        Ok(outcome) => lock_outcome_response(&state, user_id, Some(&sid), outcome).await,
+        Ok(outcome) => lock_outcome_response(&state, user_id, Some(&sid), Credential::Passcode, &meta, outcome).await,
         Err(err) => auth_error_response(err),
     }
 }
@@ -1146,6 +1219,7 @@ pub struct ResetWithPasswordBody {
 pub async fn reset_lock_with_password(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    meta: RequestMeta,
     Json(body): Json<ResetWithPasswordBody>,
 ) -> Response {
     let (user_id, sid) = match bearer_session(&headers, &state.auth) {
@@ -1162,18 +1236,23 @@ pub async fn reset_lock_with_password(
             Json(serde_json::json!({ "ok": false, "reason": "wrong_credentials", "attempts_remaining": attempts_remaining })),
         )
             .into_response(),
-        Ok(outcome) => lock_outcome_response(&state, user_id, Some(&sid), outcome).await,
+        Ok(outcome) => lock_outcome_response(&state, user_id, Some(&sid), Credential::Password, &meta, outcome).await,
         Err(err) => auth_error_response(err),
     }
 }
 
-pub async fn disable_lock(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<PasscodeBody>) -> Response {
+pub async fn disable_lock(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    meta: RequestMeta,
+    Json(body): Json<PasscodeBody>,
+) -> Response {
     let (user_id, sid) = match bearer_session(&headers, &state.auth) {
         Ok(session) => session,
         Err(status) => return status.into_response(),
     };
     match state.auth.disable_passcode(user_id, &sid, &body.passcode).await {
-        Ok(outcome) => lock_outcome_response(&state, user_id, Some(&sid), outcome).await,
+        Ok(outcome) => lock_outcome_response(&state, user_id, Some(&sid), Credential::Passcode, &meta, outcome).await,
         Err(err) => auth_error_response(err),
     }
 }
@@ -1195,7 +1274,12 @@ pub struct ConfirmRecoveryBody {
     pub new_passcode: String,
 }
 
-pub async fn set_email(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<SetEmailBody>) -> Response {
+pub async fn set_email(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    meta: RequestMeta,
+    Json(body): Json<SetEmailBody>,
+) -> Response {
     let claims = match bearer_claims(&headers, &state.auth) {
         Ok(claims) => claims,
         Err(status) => return status.into_response(),
@@ -1206,7 +1290,7 @@ pub async fn set_email(State(state): State<Arc<AppState>>, headers: HeaderMap, J
         .set_email(claims.user_id, sid, Some(body.email.as_str()), body.current_passcode.as_deref())
         .await
     {
-        Ok(outcome) => lock_outcome_response(&state, claims.user_id, sid, outcome).await,
+        Ok(outcome) => lock_outcome_response(&state, claims.user_id, sid, Credential::Passcode, &meta, outcome).await,
         Err(err) => auth_error_response(err),
     }
 }
@@ -1233,6 +1317,9 @@ pub struct ChatSummaryView {
     pub other_username: Option<String>,
     pub last_message: Option<LastMessageView>,
     pub is_self: bool,
+    /// The caller's read-only Notifications chat; `other_user_id`/
+    /// `other_username` are the system sender ("connect").
+    pub is_notifications: bool,
     pub is_archived: bool,
     pub is_group: bool,
     pub is_channel: bool,
@@ -1274,6 +1361,7 @@ pub async fn list_chats(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                         deleted: m.deleted,
                     }),
                     is_self: c.is_self,
+                    is_notifications: c.is_notifications,
                     is_archived: c.is_archived,
                     is_group: c.is_group,
                     is_channel: c.is_channel,
@@ -1308,6 +1396,16 @@ async fn reject_if_withheld(state: &AppState, message_id: i64, user_id: i64) -> 
 pub(crate) async fn reject_if_secret(state: &AppState, chat_id: i64) -> Option<Response> {
     match state.chat.chat_kind(chat_id).await {
         Ok(Some(kind)) if kind == "secret" => Some(StatusCode::FORBIDDEN.into_response()),
+        Ok(_) => None,
+        Err(_) => Some(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    }
+}
+
+/// A Notifications chat is read-only: nobody can post, upload or forward
+/// into it, and it can't be left (403). Clear/archive/pin/hide still work.
+pub(crate) async fn reject_if_notifications(state: &AppState, chat_id: i64) -> Option<Response> {
+    match state.chat.chat_kind(chat_id).await {
+        Ok(Some(kind)) if kind == "notifications" => Some(StatusCode::FORBIDDEN.into_response()),
         Ok(_) => None,
         Err(_) => Some(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
     }
@@ -1435,7 +1533,7 @@ pub async fn hide_message(
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
     match state.chat.chat_kind(chat_id).await {
-        Ok(Some(kind)) if chat_service::is_one_to_one_kind(&kind) => {}
+        Ok(Some(kind)) if chat_service::is_one_to_one_kind(&kind) || kind == "notifications" => {}
         Ok(_) => return (StatusCode::BAD_REQUEST, "hide is only available in 1:1 chats").into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -1547,6 +1645,9 @@ pub async fn leave_chat(State(state): State<Arc<AppState>>, headers: HeaderMap, 
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
     if let Some(resp) = reject_if_secret(&state, chat_id).await {
+        return resp;
+    }
+    if let Some(resp) = reject_if_notifications(&state, chat_id).await {
         return resp;
     }
     match state.chat.leave_chat(chat_id, user_id).await {

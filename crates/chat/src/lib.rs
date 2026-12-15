@@ -85,6 +85,10 @@ fn truncate_preview(text: &str, is_secret_chat: bool) -> String {
     format!("{truncated}…")
 }
 
+/// The reserved system sender (`users.is_system`, username "connect") that
+/// authors every message in a Notifications chat. Seeded by migration 0024.
+pub const SYSTEM_USER_ID: i64 = 1;
+
 #[derive(Debug, Clone)]
 pub struct ChatSummary {
     pub chat_id: i64,
@@ -98,6 +102,11 @@ pub struct ChatSummary {
     /// user has open). `other_user_id`/`other_username` are the caller's
     /// own identity in this case — there's no one else in the chat.
     pub is_self: bool,
+    /// The caller's read-only Notifications chat (`chats.kind =
+    /// 'notifications'`): one member (the caller), messages authored by
+    /// `SYSTEM_USER_ID`, whose identity fills `other_user_id`/
+    /// `other_username`.
+    pub is_notifications: bool,
     pub is_archived: bool,
     pub is_group: bool,
     /// A broadcast-style chat: only `owner`/`admin` members (see `my_role`)
@@ -213,6 +222,56 @@ impl ChatService {
             .await?;
         tx.commit().await?;
         Ok(chat_id)
+    }
+
+    /// Returns the caller's Notifications chat and whether this call created
+    /// it. Lazily created like Saved Messages; `chats.notifications_user_id`
+    /// is unique, so concurrent first calls still end up with one chat.
+    pub async fn get_or_create_notifications_chat(&self, user_id: i64) -> Result<(i64, bool), ChatError> {
+        if let Some(chat_id) = self.find_notifications_chat(user_id).await? {
+            return Ok((chat_id, false));
+        }
+        let chat_id = self.ids.next_id();
+        let mut tx = self.pool.begin().await?;
+        let inserted = sqlx::query(
+            "insert into chats (id, kind, notifications_user_id) values ($1, 'notifications', $2)
+             on conflict (notifications_user_id) do nothing",
+        )
+        .bind(chat_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            tx.rollback().await?;
+            let chat_id = self.find_notifications_chat(user_id).await?.ok_or(sqlx::Error::RowNotFound)?;
+            return Ok((chat_id, false));
+        }
+        sqlx::query("insert into chat_members (chat_id, user_id) values ($1, $2)")
+            .bind(chat_id)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok((chat_id, true))
+    }
+
+    async fn find_notifications_chat(&self, user_id: i64) -> Result<Option<i64>, ChatError> {
+        let row: Option<(i64,)> = sqlx::query_as("select id from chats where notifications_user_id = $1")
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|(id,)| id))
+    }
+
+    /// Posts a plain-text notice from `SYSTEM_USER_ID` into the user's
+    /// Notifications chat (creating it if needed). Returns the stored
+    /// message and whether the chat was just created.
+    pub async fn post_notification(&self, user_id: i64, text: String) -> Result<(Message, bool), ChatError> {
+        let (chat_id, created) = self.get_or_create_notifications_chat(user_id).await?;
+        let message = self
+            .insert_message(chat_id, SYSTEM_USER_ID, text, None, None, None, None, "text")
+            .await?;
+        Ok((message, created))
     }
 
     /// Creates a new group chat: the creator becomes `role = 'owner'`,
@@ -546,6 +605,7 @@ impl ChatService {
             media_kind: Option<String>,
             deleted_at_ms: Option<i64>,
             is_self: bool,
+            is_notifications: bool,
             is_archived: bool,
             is_group: bool,
             is_channel: bool,
@@ -568,7 +628,7 @@ impl ChatService {
         // plain SELECT.
         let rows: Vec<Row> = sqlx::query_as(
             "select * from (
-                select c.id, u.id, u.username, lm.body, lm.created_at_ms, lm.media_kind, lm.deleted_at_ms, false as is_self, me.archived_at_ms is not null as is_archived,
+                select c.id, u.id, u.username, lm.body, lm.created_at_ms, lm.media_kind, lm.deleted_at_ms, false as is_self, false as is_notifications, me.archived_at_ms is not null as is_archived,
                        false as is_group, false as is_channel, null::text as title, null::text as description, u.active_avatar_media_id as avatar_media_id, 2::bigint as member_count,
                        null::text as handle, null::text as my_role,
                        (select count(*) from messages um where um.chat_id = c.id and um.author_id <> $1 and um.deleted_at_ms is null
@@ -588,7 +648,7 @@ impl ChatService {
 
                 union all
 
-                select c.id, u.id, u.username, lm.body, lm.created_at_ms, lm.media_kind, lm.deleted_at_ms, true as is_self, me.archived_at_ms is not null as is_archived,
+                select c.id, u.id, u.username, lm.body, lm.created_at_ms, lm.media_kind, lm.deleted_at_ms, true as is_self, false as is_notifications, me.archived_at_ms is not null as is_archived,
                        false as is_group, false as is_channel, null::text as title, null::text as description, u.active_avatar_media_id as avatar_media_id, 1::bigint as member_count,
                        null::text as handle, null::text as my_role,
                        (select count(*) from messages um where um.chat_id = c.id and um.author_id <> $1 and um.deleted_at_ms is null
@@ -605,7 +665,7 @@ impl ChatService {
 
                 union all
 
-                select c.id, null::bigint, null::text, lm.body, lm.created_at_ms, lm.media_kind, lm.deleted_at_ms, false as is_self, me.archived_at_ms is not null as is_archived,
+                select c.id, null::bigint, null::text, lm.body, lm.created_at_ms, lm.media_kind, lm.deleted_at_ms, false as is_self, false as is_notifications, me.archived_at_ms is not null as is_archived,
                        c.kind = 'group' as is_group, c.kind = 'channel' as is_channel, c.title, c.description, c.avatar_media_id,
                        (select count(*) from chat_members gm where gm.chat_id = c.id and gm.left_at_ms is null) as member_count,
                        c.handle, me.role as my_role,
@@ -619,10 +679,30 @@ impl ChatService {
                     order by m.id desc limit 1
                 ) lm on true
                 where c.kind in ('group', 'channel')
-             ) combined (chat_id, other_user_id, other_username, body, created_at_ms, media_kind, deleted_at_ms, is_self, is_archived, is_group, is_channel, title, description, avatar_media_id, member_count, handle, my_role, unread_count)
+
+                union all
+
+                select c.id, u.id, u.username, lm.body, lm.created_at_ms, lm.media_kind, lm.deleted_at_ms, false as is_self, true as is_notifications, me.archived_at_ms is not null as is_archived,
+                       false as is_group, false as is_channel, null::text as title, null::text as description, u.active_avatar_media_id as avatar_media_id, 1::bigint as member_count,
+                       null::text as handle, null::text as my_role,
+                       (select count(*) from messages um where um.chat_id = c.id and um.author_id <> $1 and um.deleted_at_ms is null
+                        and um.id > greatest(coalesce(me.last_read_message_id, 0), coalesce(me.cleared_before_id, 0))
+                        and not exists (select 1 from hidden_messages hm where hm.user_id = $1 and hm.message_id = um.id)) as unread_count
+                from chats c
+                join chat_members me on me.chat_id = c.id and me.user_id = $1 and me.left_at_ms is null
+                join users u on u.id = $2
+                left join lateral (
+                    select body, created_at_ms, media_kind, deleted_at_ms from messages m
+                    where m.chat_id = c.id and m.id > coalesce(me.cleared_before_id, 0)
+                      and not exists (select 1 from hidden_messages hm where hm.user_id = $1 and hm.message_id = m.id)
+                    order by m.id desc limit 1
+                ) lm on true
+                where c.kind = 'notifications'
+             ) combined (chat_id, other_user_id, other_username, body, created_at_ms, media_kind, deleted_at_ms, is_self, is_notifications, is_archived, is_group, is_channel, title, description, avatar_media_id, member_count, handle, my_role, unread_count)
              order by coalesce(created_at_ms, 0) desc",
         )
         .bind(user_id)
+        .bind(SYSTEM_USER_ID)
         .fetch_all(&self.pool)
         .await?;
 
@@ -639,6 +719,7 @@ impl ChatService {
                     deleted: row.deleted_at_ms.is_some(),
                 }),
                 is_self: row.is_self,
+                is_notifications: row.is_notifications,
                 is_archived: row.is_archived,
                 is_group: row.is_group,
                 is_channel: row.is_channel,

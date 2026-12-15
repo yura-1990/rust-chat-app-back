@@ -14,6 +14,22 @@ pub fn idle_minutes_for_seconds(seconds: i32) -> i32 {
     (seconds + 59) / 60
 }
 
+/// Tamper reports kept per user per rolling hour; beyond this a report
+/// still ends the session but is not recorded or announced.
+pub const TAMPER_REPORTS_PER_HOUR: i64 = 5;
+pub const TAMPER_KIND_MAX_CHARS: usize = 64;
+
+/// `POST /security/lock/tamper` `kind`: 1-64 characters, no control
+/// characters (it is quoted into a notice).
+pub fn validate_tamper_kind(kind: &str) -> Result<(), AuthError> {
+    let chars = kind.chars().count();
+    if (1..=TAMPER_KIND_MAX_CHARS).contains(&chars) && !kind.chars().any(char::is_control) {
+        Ok(())
+    } else {
+        Err(AuthError::InvalidTamperKind)
+    }
+}
+
 pub const PASSCODE_MIN_CHARS: usize = 4;
 pub const PASSCODE_MAX_CHARS: usize = 32;
 
@@ -90,6 +106,21 @@ mod recovery_tests {
     fn hash_is_deterministic() {
         let token = generate_recovery_token();
         assert_eq!(hash_recovery_token(&token), hash_recovery_token(&token));
+    }
+}
+
+#[cfg(test)]
+mod tamper_tests {
+    use super::validate_tamper_kind;
+
+    #[test]
+    fn tamper_kind_rules() {
+        assert!(validate_tamper_kind("devtools").is_ok());
+        assert!(validate_tamper_kind(&"x".repeat(64)).is_ok());
+        assert!(validate_tamper_kind(&"я".repeat(64)).is_ok());
+        assert!(validate_tamper_kind(&"x".repeat(65)).is_err());
+        assert!(validate_tamper_kind("").is_err());
+        assert!(validate_tamper_kind("a\nb").is_err());
     }
 }
 

@@ -294,6 +294,9 @@ pub async fn upload(
     if let Some(resp) = crate::http::reject_if_secret(&state, chat_id).await {
         return resp;
     }
+    if let Some(resp) = crate::http::reject_if_notifications(&state, chat_id).await {
+        return resp;
+    }
 
     if !["image", "file", "round_video", "video", "voice"].contains(&query.kind.as_str()) {
         return (StatusCode::BAD_REQUEST, "kind must be image, file, round_video, video, or voice").into_response();
@@ -433,6 +436,9 @@ pub async fn forward(
     }
 
     if let Some(resp) = crate::http::reject_if_secret(&state, dest_chat_id).await {
+        return resp;
+    }
+    if let Some(resp) = crate::http::reject_if_notifications(&state, dest_chat_id).await {
         return resp;
     }
 

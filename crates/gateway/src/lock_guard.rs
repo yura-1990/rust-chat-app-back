@@ -27,6 +27,7 @@ pub fn is_lock_exempt(method: &Method, path: &str) -> bool {
             | "/security/lock/lock"
             | "/security/lock/heartbeat"
             | "/security/lock/reset-with-password"
+            | "/security/lock/tamper"
     ) || (path == "/me" && method == Method::GET)
         || path.starts_with("/auth/")
         || path.starts_with("/security/lock/recovery/")
@@ -106,6 +107,7 @@ mod tests {
             "/security/lock/lock",
             "/security/lock/heartbeat",
             "/security/lock/reset-with-password",
+            "/security/lock/tamper",
             "/security/lock/recovery/request",
             "/security/lock/recovery/confirm",
         ] {

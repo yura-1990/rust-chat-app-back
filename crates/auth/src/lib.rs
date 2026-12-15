@@ -100,7 +100,7 @@ impl AuthService {
 
     pub async fn login(&self, username: &str, password: &str) -> Result<(i64, String), AuthError> {
         let row: Option<(i64, String)> =
-            sqlx::query_as("select id, password_hash from users where username = $1")
+            sqlx::query_as("select id, password_hash from users where username = $1 and not is_system")
                 .bind(username)
                 .fetch_optional(&self.pool)
                 .await?;
@@ -259,6 +259,57 @@ impl AuthService {
         Ok(outcome)
     }
 
+    /// `POST /security/lock/tamper`: the client caught an attempt to get
+    /// past the lock screen. Ends this device session (like `ForceLogout`)
+    /// and starts the `LOCKOUT_MS` lockout. Returns whether the report is
+    /// within `TAMPER_REPORTS_PER_HOUR` for this user (then it is recorded
+    /// and should be announced); beyond the cap it is dropped silently, but
+    /// the session is still ended. A gone session is `Err(SessionInvalid)`,
+    /// so one session reports at most once.
+    pub async fn report_tamper(&self, user_id: i64, sid: &str, kind: &str) -> Result<bool, AuthError> {
+        lock::validate_tamper_kind(kind)?;
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
+        let row: Option<(bool,)> = sqlx::query_as("select lock_enabled from users where id = $1 for update")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some((true,)) = row else {
+            return Err(AuthError::LockNotEnabled);
+        };
+        lock_live_session(&mut tx, user_id, sid).await?;
+
+        sqlx::query("update users set lock_failed_attempts = 0, lock_locked_until = $1 where id = $2")
+            .bind(now + lock::LOCKOUT_MS)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("delete from lock_sessions where sid = $1 and user_id = $2")
+            .bind(sid)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let (recent,): (i64,) =
+            sqlx::query_as("select count(*) from lock_tamper_events where user_id = $1 and created_at_ms > $2")
+                .bind(user_id)
+                .bind(now - 3_600_000)
+                .fetch_one(&mut *tx)
+                .await?;
+        let report = recent < lock::TAMPER_REPORTS_PER_HOUR;
+        if report {
+            sqlx::query("insert into lock_tamper_events (id, user_id, kind, created_at_ms) values ($1, $2, $3, $4)")
+                .bind(self.ids.next_id())
+                .bind(user_id)
+                .bind(kind)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(report)
+    }
+
     pub async fn verify_account_password(&self, user_id: i64, password: &str) -> Result<(), AuthError> {
         let row: Option<(String,)> = sqlx::query_as("select password_hash from users where id = $1")
             .bind(user_id)
@@ -275,7 +326,7 @@ impl AuthService {
 
     pub async fn find_by_username(&self, username: &str) -> Result<Option<UserSummary>, AuthError> {
         let row: Option<UserRow> = sqlx::query_as(
-            "select id, username, handle, bio, active_avatar_media_id from users where username = $1",
+            "select id, username, handle, bio, active_avatar_media_id from users where username = $1 and not is_system",
         )
         .bind(username)
         .fetch_optional(&self.pool)
@@ -302,7 +353,7 @@ impl AuthService {
         let pattern = format!("{escaped}%");
         let rows: Vec<UserRow> = sqlx::query_as(
             "select id, username, handle, bio, active_avatar_media_id from users
-             where (username ilike $1 or handle ilike $1) and id != $2
+             where (username ilike $1 or handle ilike $1) and id != $2 and not is_system
              order by username limit $3",
         )
         .bind(pattern)
